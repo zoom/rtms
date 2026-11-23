@@ -2,11 +2,31 @@
 #define RTMS_H
 
 #include "rtms_sdk.h"
+#include "rtms_log.h"
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <sstream>
 #include <thread>
 #include <mutex>
 #include <vector>
+
+// ============================================================================
+// SDK API generation.
+// RTMS_SDK_HAS_OPTIONS=1 when built against the 2026-11 SDK (or newer), which
+// adds rtms_sdk::set_option() (SRT transport, protobuf, application-layer
+// encryption), on_chat_data(), rtms_metadata::channel_id and per-target AI
+// interpreter user ids, and removes the 'ale' argument from config().
+// CMake detects this from the headers; the fallback below covers IDEs and
+// other build systems (MAX_AI_TARGET_NUM was introduced in the same release).
+// ============================================================================
+#ifndef RTMS_SDK_HAS_OPTIONS
+#  if defined(MAX_AI_TARGET_NUM)
+#    define RTMS_SDK_HAS_OPTIONS 1
+#  else
+#    define RTMS_SDK_HAS_OPTIONS 0
+#  endif
+#endif
 
 using namespace std;
 namespace rtms {
@@ -61,12 +81,15 @@ public:
     int toneId() const;
     string voiceId() const;
     string engine() const;
+    // Participants this target language applies to (2026-11 SDK; empty otherwise).
+    const vector<uint32_t>& userIds() const;
 
 private:
     int lid_;
     int tone_id_;
     string voice_id_;
     string engine_;
+    vector<uint32_t> user_ids_;
 };
 
 class AiInterpreter {
@@ -77,6 +100,8 @@ public:
     uint64_t timestamp() const;
     int channelNum() const;
     int sampleRate() const;
+    // Voice-clone consent flag reported by the SDK (2026-11 SDK; 0 otherwise).
+    int voiceCloneConsent() const;
     const vector<AiTargetLanguage>& targets() const;
 
 private:
@@ -84,15 +109,22 @@ private:
     uint64_t timestamp_;
     int channel_num_;
     int sample_rate_;
+    int voice_clone_consent_;
     vector<AiTargetLanguage> targets_;
 };
 
 class Metadata {
 public:
+    // Builds from SDK metadata. Pointer fields are read defensively (bounded and,
+    // on Linux, fault-safe) because some SDK builds pass partially initialized
+    // structs for some media types.
     explicit Metadata(const rtms_metadata& metadata);
 
     string userName() const;
     int userId() const;
+    // ZCC channel identifier (2026-11 SDK). ZCC audio/transcript carry no
+    // user id; use channelId() to attribute speech. Empty when not provided.
+    string channelId() const;
     uint64_t startTs() const;
     uint64_t endTs() const;
     const AiInterpreter& aiInterpreter() const;
@@ -100,10 +132,16 @@ public:
 private:
     string user_name_;
     int user_id_;
+    string channel_id_;
     uint64_t start_ts_;
     uint64_t end_ts_;
     AiInterpreter ai_interpreter_;
 };
+
+// Copies a NUL-terminated C string from SDK-provided memory without crashing
+// on invalid pointers. Returns "" for NULL/low addresses or unreadable memory
+// and truncates at max_len bytes. Exposed for tests.
+string safeCopyCString(const char* p, size_t max_len = 4096);
 
 class BaseMediaParams {
 public:
@@ -229,13 +267,22 @@ enum class EVENT_TYPE {
         MEDIA_CONNECTION_INTERRUPTED = 7,
         PARTICIPANT_VIDEO_ON         = 8,
         PARTICIPANT_VIDEO_OFF        = 9,
-        // ZCC voice events (kept here for backward compatibility)
+        // ZCC voice events (kept here for backward compatibility).
+        // Deprecated: these overlap meeting events numerically (event types are
+        // only unique within a product). Use ZCC_VOICE_EVENT_TYPE or EVENT_CODE.
         CONSUMER_ANSWERED            = 8,
         CONSUMER_END                 = 9,
         USER_ANSWERED                = 10,
         USER_END                     = 11,
         USER_HOLD                    = 12,
         USER_UNHOLD                  = 13,
+        // Private chat group events (meeting chat, 2026-11 SDK). Declared after
+        // the ZCC entries so existing name lookups by value are unchanged.
+        CHAT_GROUP_CREATE               = 10,
+        CHAT_GROUP_DELETE               = 11,
+        CHAT_GROUP_MEMBERS_ADD          = 12,
+        CHAT_GROUP_MEMBERS_DELETE       = 13,
+        CHAT_GROUP_MEMBER_STATUS_UPDATE = 14,
 };
 
 
@@ -263,7 +310,141 @@ enum class ZCC_VOICE_EVENT_TYPE {
     CONFERENCE_PARTICIPANT_INVITED = 26,
     CONFERENCE_PARTICIPANT_REJECTED = 27,
     CONFERENCE_PARTICIPANT_TIMEOUT = 28,
+    CONFERENCE_PARTICIPANT_LEFT    = 29,
+    FLOW_ENTER                     = 30,
+    FLOW_EXIT                      = 31,
+    DTMF_STARTED                   = 32,
+    DTMF_ENDED                     = 33,
+    QUEUE_WAITING                  = 34,
 };
+
+// EVENT_CODE — globally unique event codes (server RtmsEventCode, 2026-11 SDK).
+// Unlike EVENT_TYPE / ZCC_VOICE_EVENT_TYPE (legacy V1 numbering, unique only
+// within a product), codes are namespaced by range: common 0-999, meeting
+// 1000-1999, ZCC voice 2000-2999, Zoom Phone 3000-3999.
+// ZCC: code = ZCC_VOICE_EVENT_TYPE value + 1992.
+enum class EVENT_CODE {
+    UNDEFINED                                   = 0,
+    FIRST_PACKET_TIMESTAMP                      = 1,
+    MEDIA_CONNECTION_INTERRUPTED                = 2,
+    VIDEO_SUBSCRIPTION_TERMINATED_BY_USER_LEAVE = 3,
+    MEDIA_DATA_USER_INFO                        = 4,
+    MEETING_ACTIVE_SPEAKER_CHANGE               = 1000,
+    MEETING_PARTICIPANT_JOIN                    = 1001,
+    MEETING_PARTICIPANT_LEAVE                   = 1002,
+    MEETING_SHARING_START                       = 1003,
+    MEETING_SHARING_STOP                        = 1004,
+    MEETING_PARTICIPANT_VIDEO_ON                = 1005,
+    MEETING_PARTICIPANT_VIDEO_OFF               = 1006,
+    MEETING_CHAT_GROUP_CREATE                   = 1007,
+    MEETING_CHAT_GROUP_DELETE                   = 1008,
+    MEETING_CHAT_GROUP_MEMBERS_ADD              = 1009,
+    MEETING_CHAT_GROUP_MEMBERS_DELETE           = 1010,
+    MEETING_CHAT_GROUP_MEMBER_STATUS_UPDATE     = 1011,
+    ZCC_VOICE_CONSUMER_ANSWERED                 = 2000,
+    ZCC_VOICE_CONSUMER_END                      = 2001,
+    ZCC_VOICE_USER_ANSWERED                     = 2002,
+    ZCC_VOICE_USER_END                          = 2003,
+    ZCC_VOICE_USER_HOLD                         = 2004,
+    ZCC_VOICE_USER_UNHOLD                       = 2005,
+    ZCC_VOICE_MONITOR_STARTED                   = 2006,
+    ZCC_VOICE_MONITOR_TRANSITIONED              = 2007,
+    ZCC_VOICE_MONITOR_ENDED                     = 2008,
+    ZCC_VOICE_TAKEOVER_STARTED                  = 2009,
+    ZCC_VOICE_TRANSFER_INITIATED                = 2010,
+    ZCC_VOICE_TRANSFER_CANCELED                 = 2011,
+    ZCC_VOICE_TRANSFER_ACCEPTED                 = 2012,
+    ZCC_VOICE_TRANSFER_COMPLETED                = 2013,
+    ZCC_VOICE_TRANSFER_REJECTED                 = 2014,
+    ZCC_VOICE_TRANSFER_TIMEOUT                  = 2015,
+    ZCC_VOICE_CONFERENCE_CANCELED               = 2016,
+    ZCC_VOICE_CONFERENCE_PARTICIPANT_CANCELED   = 2017,
+    ZCC_VOICE_CONFERENCE_PARTICIPANT_INVITED    = 2018,
+    ZCC_VOICE_CONFERENCE_PARTICIPANT_REJECTED   = 2019,
+    ZCC_VOICE_CONFERENCE_PARTICIPANT_TIMEOUT    = 2020,
+    ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT       = 2021,
+    ZCC_VOICE_FLOW_ENTER                        = 2022,
+    ZCC_VOICE_FLOW_EXIT                         = 2023,
+    ZCC_VOICE_DTMF_STARTED                      = 2024,
+    ZCC_VOICE_DTMF_ENDED                        = 2025,
+    ZCC_VOICE_QUEUE_WAITING                     = 2026,
+    ZP_CALL_INFO_UPDATED                        = 3000,
+    ZP_CALL_HOLD                                = 3001,
+    ZP_CALL_RESUME                              = 3002,
+    ZP_CALL_TRANSFER_COMPLETED                  = 3003,
+};
+
+// TRANSPORT_PROTOCOL — media/data transport (2026-11 SDK set_option).
+// The SDK accepts only WEBSOCKET and SRT.
+enum class TRANSPORT_PROTOCOL {
+    WEBSOCKET = 1,
+    SRT       = 5,
+};
+
+// MESSAGE_FORMAT — SDK <-> server message encoding (2026-11 SDK set_option).
+enum class MESSAGE_FORMAT {
+    JSON     = 1,
+    PROTOBUF = 2,
+};
+
+#if RTMS_SDK_HAS_OPTIONS
+// Keep wrapper enums in lock-step with the SDK header.
+static_assert((int)EVENT_CODE::UNDEFINED == (int)::RTMS_EVENT_CODE_UNDEFINED);
+static_assert((int)EVENT_CODE::FIRST_PACKET_TIMESTAMP == (int)::RTMS_EVENT_CODE_FIRST_PACKET_TIMESTAMP);
+static_assert((int)EVENT_CODE::MEDIA_CONNECTION_INTERRUPTED == (int)::RTMS_EVENT_CODE_MEDIA_CONNECTION_INTERRUPTED);
+static_assert((int)EVENT_CODE::VIDEO_SUBSCRIPTION_TERMINATED_BY_USER_LEAVE == (int)::RTMS_EVENT_CODE_VIDEO_SUBSCRIPTION_TERMINATED_BY_USER_LEAVE);
+static_assert((int)EVENT_CODE::MEDIA_DATA_USER_INFO == (int)::RTMS_EVENT_CODE_MEDIA_DATA_USER_INFO);
+static_assert((int)EVENT_CODE::MEETING_ACTIVE_SPEAKER_CHANGE == (int)::RTMS_EVENT_CODE_MEETING_ACTIVE_SPEAKER_CHANGE);
+static_assert((int)EVENT_CODE::MEETING_PARTICIPANT_JOIN == (int)::RTMS_EVENT_CODE_MEETING_PARTICIPANT_JOIN);
+static_assert((int)EVENT_CODE::MEETING_PARTICIPANT_LEAVE == (int)::RTMS_EVENT_CODE_MEETING_PARTICIPANT_LEAVE);
+static_assert((int)EVENT_CODE::MEETING_SHARING_START == (int)::RTMS_EVENT_CODE_MEETING_SHARING_START);
+static_assert((int)EVENT_CODE::MEETING_SHARING_STOP == (int)::RTMS_EVENT_CODE_MEETING_SHARING_STOP);
+static_assert((int)EVENT_CODE::MEETING_PARTICIPANT_VIDEO_ON == (int)::RTMS_EVENT_CODE_MEETING_PARTICIPANT_VIDEO_ON);
+static_assert((int)EVENT_CODE::MEETING_PARTICIPANT_VIDEO_OFF == (int)::RTMS_EVENT_CODE_MEETING_PARTICIPANT_VIDEO_OFF);
+static_assert((int)EVENT_CODE::MEETING_CHAT_GROUP_CREATE == (int)::RTMS_EVENT_CODE_MEETING_CHAT_GROUP_CREATE);
+static_assert((int)EVENT_CODE::MEETING_CHAT_GROUP_DELETE == (int)::RTMS_EVENT_CODE_MEETING_CHAT_GROUP_DELETE);
+static_assert((int)EVENT_CODE::MEETING_CHAT_GROUP_MEMBERS_ADD == (int)::RTMS_EVENT_CODE_MEETING_CHAT_GROUP_MEMBERS_ADD);
+static_assert((int)EVENT_CODE::MEETING_CHAT_GROUP_MEMBERS_DELETE == (int)::RTMS_EVENT_CODE_MEETING_CHAT_GROUP_MEMBERS_DELETE);
+static_assert((int)EVENT_CODE::MEETING_CHAT_GROUP_MEMBER_STATUS_UPDATE == (int)::RTMS_EVENT_CODE_MEETING_CHAT_GROUP_MEMBER_STATUS_UPDATE);
+static_assert((int)EVENT_CODE::ZCC_VOICE_CONSUMER_ANSWERED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_CONSUMER_ANSWERED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_CONSUMER_END == (int)::RTMS_EVENT_CODE_ZCC_VOICE_CONSUMER_END);
+static_assert((int)EVENT_CODE::ZCC_VOICE_USER_ANSWERED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_USER_ANSWERED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_USER_END == (int)::RTMS_EVENT_CODE_ZCC_VOICE_USER_END);
+static_assert((int)EVENT_CODE::ZCC_VOICE_USER_HOLD == (int)::RTMS_EVENT_CODE_ZCC_VOICE_USER_HOLD);
+static_assert((int)EVENT_CODE::ZCC_VOICE_USER_UNHOLD == (int)::RTMS_EVENT_CODE_ZCC_VOICE_USER_UNHOLD);
+static_assert((int)EVENT_CODE::ZCC_VOICE_MONITOR_STARTED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_MONITOR_STARTED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_MONITOR_TRANSITIONED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_MONITOR_TRANSITIONED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_MONITOR_ENDED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_MONITOR_ENDED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_TAKEOVER_STARTED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_TAKEOVER_STARTED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_TRANSFER_INITIATED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_TRANSFER_INITIATED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_TRANSFER_CANCELED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_TRANSFER_CANCELED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_TRANSFER_ACCEPTED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_TRANSFER_ACCEPTED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_TRANSFER_COMPLETED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_TRANSFER_COMPLETED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_TRANSFER_REJECTED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_TRANSFER_REJECTED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_TRANSFER_TIMEOUT == (int)::RTMS_EVENT_CODE_ZCC_VOICE_TRANSFER_TIMEOUT);
+static_assert((int)EVENT_CODE::ZCC_VOICE_CONFERENCE_CANCELED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_CONFERENCE_CANCELED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_CANCELED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_CONFERENCE_PARTICIPANT_CANCELED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_INVITED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_CONFERENCE_PARTICIPANT_INVITED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_REJECTED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_CONFERENCE_PARTICIPANT_REJECTED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_TIMEOUT == (int)::RTMS_EVENT_CODE_ZCC_VOICE_CONFERENCE_PARTICIPANT_TIMEOUT);
+static_assert((int)EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT == (int)::RTMS_EVENT_CODE_ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT);
+static_assert((int)EVENT_CODE::ZCC_VOICE_FLOW_ENTER == (int)::RTMS_EVENT_CODE_ZCC_VOICE_FLOW_ENTER);
+static_assert((int)EVENT_CODE::ZCC_VOICE_FLOW_EXIT == (int)::RTMS_EVENT_CODE_ZCC_VOICE_FLOW_EXIT);
+static_assert((int)EVENT_CODE::ZCC_VOICE_DTMF_STARTED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_DTMF_STARTED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_DTMF_ENDED == (int)::RTMS_EVENT_CODE_ZCC_VOICE_DTMF_ENDED);
+static_assert((int)EVENT_CODE::ZCC_VOICE_QUEUE_WAITING == (int)::RTMS_EVENT_CODE_ZCC_VOICE_QUEUE_WAITING);
+static_assert((int)EVENT_CODE::ZP_CALL_INFO_UPDATED == (int)::RTMS_EVENT_CODE_ZP_CALL_INFO_UPDATED);
+static_assert((int)EVENT_CODE::ZP_CALL_HOLD == (int)::RTMS_EVENT_CODE_ZP_CALL_HOLD);
+static_assert((int)EVENT_CODE::ZP_CALL_RESUME == (int)::RTMS_EVENT_CODE_ZP_CALL_RESUME);
+static_assert((int)EVENT_CODE::ZP_CALL_TRANSFER_COMPLETED == (int)::RTMS_EVENT_CODE_ZP_CALL_TRANSFER_COMPLETED);
+static_assert((int)TRANSPORT_PROTOCOL::WEBSOCKET == (int)::WEBSOCKET);
+static_assert((int)TRANSPORT_PROTOCOL::SRT == (int)::SRT);
+static_assert((int)MESSAGE_FORMAT::JSON == (int)::RTMS_MESSAGE_FORMAT_JSON);
+static_assert((int)MESSAGE_FORMAT::PROTOBUF == (int)::RTMS_MESSAGE_FORMAT_PROTOBUF);
+static_assert((int)EVENT_TYPE::CHAT_GROUP_CREATE == (int)::CHAT_GROUP_CREATE);
+static_assert((int)EVENT_TYPE::CHAT_GROUP_MEMBER_STATUS_UPDATE == (int)::CHAT_GROUP_MEMBER_STATUS_UPDATE);
+static_assert((int)EVENT_TYPE::PARTICIPANT_VIDEO_OFF == (int)::PARTICIPANT_VIDEO_OFF);
+#endif
 
 // MESSAGE_TYPE — WebSocket protocol message types
 enum class MESSAGE_TYPE {
@@ -543,6 +724,7 @@ public:
     using AudioDataFn = function<void(const vector<uint8_t>&, uint64_t, const Metadata&)>;
     using VideoDataFn = function<void(const vector<uint8_t>&, uint64_t,  const Metadata&)>;
     using TranscriptDataFn = function<void(const vector<uint8_t>&, uint64_t, const Metadata&)>;
+    using ChatDataFn = function<void(const vector<uint8_t>&, uint64_t, const Metadata&)>;
     using LeaveFn = function<void(int)>;
     using EventExFn = function<void(const string&)>;
     using ParticipantVideoFn = function<void(const vector<int>&, bool)>;
@@ -566,12 +748,40 @@ public:
 
     static void initialize(const string& ca, int is_verify_cert = 1, const char* agent = nullptr);
     static void uninitialize();
-    void configure(const MediaParams& params, int media_types, bool enable_application_layer_encryption = false, bool apply_defaults = true);
+    // Store media params/types; applied to the SDK at join() (or immediately if
+    // already joined), filling defaults for enabled types without params.
+    void configure(const MediaParams& params, int media_types);
 
     void enableVideo(bool enable);
     void enableAudio(bool enable);
     void enableTranscript(bool enable);
     void enableDeskshare(bool enable);
+    void enableChat(bool enable);
+
+    // ---- Connection options (must be set before join()) --------------------
+    // 2026-11 SDK: applied via rtms_sdk::set_option(). On older SDKs (e.g. the
+    // current darwin-arm64 build) only the default values are accepted;
+    // SRT/PROTOBUF throw RTMS_SDK_NOT_EXIST "not supported on this platform".
+    // Application-layer encryption works on both SDK generations.
+    void setTransportProtocol(int protocol);          // TRANSPORT_PROTOCOL
+    void setMessageFormat(int format);                // MESSAGE_FORMAT
+    void setApplicationLayerEncryption(bool enable);
+    int transportProtocol() const;                    // 0 = SDK default (WEBSOCKET)
+    int messageFormat() const;                        // 0 = SDK default (JSON)
+    bool applicationLayerEncryption() const;
+
+    // Validation helpers shared by all bindings (no SDK handle needed), so
+    // bindings that defer SDK allocation can still fail fast with the same
+    // error text. Throw rtms::Exception on invalid/unsupported values.
+    static void validateTransportProtocol(int protocol);
+    static void validateMessageFormat(int format);
+    static void validateProxyCompatibility(int protocol, const string& proxy_type);
+
+    // Capabilities of the SDK this module was built against.
+    static bool sdkSupportsOptions();     // set_option, SRT, protobuf
+    static bool sdkSupportsChat();        // on_chat_data
+    static bool sdkSupportsChannelId();   // rtms_metadata::channel_id
+    static const char* platformName();    // "linux-x64", "darwin-arm64", ...
 
     void setOnJoinConfirm(JoinConfirmFn callback);
     void setOnSessionUpdate(SessionUpdateFn callback);
@@ -580,11 +790,19 @@ public:
     void setOnAudioData(AudioDataFn callback);
     void setOnVideoData(VideoDataFn callback);
     void setOnTranscriptData(TranscriptDataFn callback);
+    // Meeting chat messages (2026-11 SDK). Returns false and logs a warning
+    // when the SDK does not support chat (callback is stored but never fires).
+    bool setOnChatData(ChatDataFn callback);
     void setOnLeave(LeaveFn callback);
     void setOnEventEx(EventExFn callback);
 
     void subscribeEvent(const std::vector<int>& events);
     void unsubscribeEvent(const std::vector<int>& events);
+
+    // Event subscription introspection (diagnostics).
+    std::vector<int> subscribedEvents() const;     // accepted by the SDK
+    std::vector<int> pendingEvents() const;        // queued until join confirm
+    std::vector<int> failedSubscriptions() const;  // SDK rejected the flush
 
     void setDeskshareParams(const DeskshareParams& ds_params);
     void setVideoParams(const VideoParams& video_params);
@@ -613,6 +831,9 @@ public:
     void on_video_data(unsigned char* data_buf, int size, uint64_t timestamp, struct rtms_metadata* md) override;
     void on_ds_data(unsigned char* data_buf, int size, uint64_t timestamp, struct rtms_metadata* md) override;
     void on_transcript_data(unsigned char* data_buf, int size, uint64_t timestamp, struct rtms_metadata* md) override;
+#if RTMS_SDK_HAS_OPTIONS
+    void on_chat_data(unsigned char* data_buf, int size, uint64_t timestamp, struct rtms_metadata* md) override;
+#endif
     void on_leave(int reason) override;
     void on_event_ex(const std::string& compact_str) override;
     void on_participant_video(std::vector<int> users, bool is_on) override;
@@ -637,6 +858,7 @@ private:
     AudioDataFn audio_data_callback_;
     VideoDataFn video_data_callback_;
     TranscriptDataFn transcript_data_callback_;
+    ChatDataFn chat_data_callback_;
     LeaveFn leave_callback_;
     EventExFn event_ex_callback_;
     ParticipantVideoFn participant_video_callback_;
@@ -647,9 +869,24 @@ private:
     // Event subscription timing: subscriptions must be deferred until after join is confirmed
     bool join_confirmed_;
     std::vector<int> pending_event_subscriptions_;
+    std::vector<int> failed_event_subscriptions_;
     void processPendingSubscriptions();
 
+    // Connection options (0 = not set; SDK default applies)
+    int transport_protocol_;
+    int message_format_;
+    bool ale_;
+    bool ale_set_;
+    string proxy_type_;
+    void applyConnectionOptions();
+
+    // Copy of the stream id for log records (avoids taking mutex_ to log).
+    string log_stream_id_;
+
+    void applyMediaConfig(bool apply_defaults);
     void throwIfError(int result, const std::string& operation) const;
+    void requireSdk(const char* operation) const;
+    void requireNotJoined(const char* operation) const;
     void updateMediaConfiguration(int mediaType, bool enable = true);
 };
 }

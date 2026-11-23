@@ -23,23 +23,61 @@ rtms_sdk::~rtms_sdk() {}
 
 int rtms_sdk::open(rtms_sdk_sink* sink) {
     ++g_mock_state.open_calls;
+    g_mock_state.call_log.push_back("open");
     g_mock_state.last_sink = sink;
     return g_mock_state.open_result;
 }
 
-int rtms_sdk::config(struct media_parameters* params, int media_types, int ale, int feature_ids) {
+static int mock_config(struct media_parameters* params, int media_types, int feature_ids) {
     ++g_mock_state.config_calls;
+    g_mock_state.call_log.push_back("config");
     g_mock_state.last_media_types = media_types;
-    g_mock_state.last_ale         = ale;
+    g_mock_state.last_feature_ids = feature_ids;
+    g_mock_state.last_config_params_null = (params == nullptr);
+    g_mock_state.config_media_types_history.push_back(media_types);
     g_mock_state.last_transcript_params.reset();
     if (params && params->tr_param) {
         g_mock_state.last_transcript_params = *params->tr_param;
     }
+    if (g_mock_state.config_result_with_chat != RTMS_SDK_OK && (media_types & SDK_CHAT)) {
+        return g_mock_state.config_result_with_chat;
+    }
     return g_mock_state.config_result;
 }
 
+#if RTMS_SDK_HAS_OPTIONS
+int rtms_sdk::config(struct media_parameters* params, int media_types, int feature_ids) {
+    return mock_config(params, media_types, feature_ids);
+}
+
+int rtms_sdk::set_option(int key, void* value) {
+    ++g_mock_state.set_option_calls;
+    int v = value ? *static_cast<int*>(value) : -1;
+    g_mock_state.options_set.emplace_back(key, v);
+    g_mock_state.call_log.push_back("set_option:" + std::to_string(key) + "=" + std::to_string(v));
+    if (key == RTMS_FEATURE_OPT_ALE) g_mock_state.last_ale = v;
+    return g_mock_state.set_option_result;
+}
+
+int rtms_sdk::get_option(int key, void* value) {
+    for (auto it = g_mock_state.options_set.rbegin(); it != g_mock_state.options_set.rend(); ++it) {
+        if (it->first == key) {
+            if (value) *static_cast<int*>(value) = it->second;
+            return RTMS_SDK_OK;
+        }
+    }
+    return RTMS_SDK_INVALID_ARGS;
+}
+#else
+int rtms_sdk::config(struct media_parameters* params, int media_types, int ale, int feature_ids) {
+    g_mock_state.last_ale = ale;
+    return mock_config(params, media_types, feature_ids);
+}
+#endif
+
 int rtms_sdk::set_proxy(std::string proxy_type, std::string proxy_url) {
     ++g_mock_state.proxy_calls;
+    g_mock_state.call_log.push_back("set_proxy");
     g_mock_state.last_proxy_type = std::move(proxy_type);
     g_mock_state.last_proxy_url  = std::move(proxy_url);
     return g_mock_state.proxy_result;
@@ -48,6 +86,7 @@ int rtms_sdk::set_proxy(std::string proxy_type, std::string proxy_url) {
 int rtms_sdk::join(const char* meeting_uuid, const char* rtms_stream_id,
                    const char* signature, const char* server_url, int timeout) {
     ++g_mock_state.join_calls;
+    g_mock_state.call_log.push_back("join");
     g_mock_state.last_meeting_uuid = meeting_uuid  ? meeting_uuid  : "";
     g_mock_state.last_stream_id    = rtms_stream_id ? rtms_stream_id : "";
     g_mock_state.last_signature    = signature     ? signature     : "";
@@ -62,6 +101,7 @@ int rtms_sdk::send_data(int, unsigned char*, int, uint64_t, void*) {
 
 int rtms_sdk::leave(int) {
     ++g_mock_state.leave_calls;
+    g_mock_state.call_log.push_back("leave");
     return g_mock_state.leave_result;
 }
 
@@ -166,6 +206,13 @@ void mock_trigger_transcript_data(unsigned char* buf, int size, uint64_t ts, rtm
     if (g_mock_state.last_sink)
         g_mock_state.last_sink->on_transcript_data(buf, size, ts, md);
 }
+
+#if RTMS_SDK_HAS_OPTIONS
+void mock_trigger_chat_data(unsigned char* buf, int size, uint64_t ts, rtms_metadata* md) {
+    if (g_mock_state.last_sink)
+        g_mock_state.last_sink->on_chat_data(buf, size, ts, md);
+}
+#endif
 
 void mock_trigger_leave(int reason) {
     if (g_mock_state.last_sink)

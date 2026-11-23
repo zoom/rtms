@@ -2,6 +2,16 @@
 #include <cstring>
 #include <iostream>
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstdlib>
+#include <filesystem>
+#include <iterator>
+
+#if defined(__linux__)
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 
 namespace rtms {
 
@@ -12,23 +22,119 @@ int Exception::code() const noexcept {
     return error_code_;
 }
 
+// ============================================================================
+// Defensive reads of SDK-provided memory
+// ============================================================================
+
+namespace {
+
+constexpr uintptr_t kMinValidAddress = 0xFFFF;
+
+#if defined(__linux__)
+// 0 = not yet known, 1 = process_vm_readv works, -1 = unavailable (seccomp etc.)
+std::atomic<int> g_vm_read_state{0};
+
+// Reads a C string through process_vm_readv on our own process: an invalid
+// address yields EFAULT instead of SIGSEGV. Returns false when the syscall is
+// unavailable so the caller can fall back to a direct read.
+bool faultSafeCopy(const char* p, size_t max_len, string& out) {
+    if (g_vm_read_state.load(std::memory_order_relaxed) < 0) return false;
+
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) page_size = 4096;
+    const pid_t self = getpid();
+    uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    char buf[256];
+
+    out.clear();
+    while (out.size() < max_len) {
+        // Never cross a page boundary in one read: a partial failure would
+        // otherwise discard the readable prefix.
+        size_t to_page_end = static_cast<size_t>(page_size) - (addr % static_cast<size_t>(page_size));
+        size_t want = std::min({sizeof(buf), to_page_end, max_len - out.size()});
+        struct iovec local_iov{buf, want};
+        struct iovec remote_iov{reinterpret_cast<void*>(addr), want};
+        ssize_t n = process_vm_readv(self, &local_iov, 1, &remote_iov, 1, 0);
+        if (n < 0) {
+            if (errno == ENOSYS || errno == EPERM || errno == EACCES) {
+                int expected = 0;
+                if (g_vm_read_state.compare_exchange_strong(expected, -1)) {
+                    RTMS_LOG(Warn, "core", "", "process_vm_readv unavailable (errno=" << errno
+                             << "); SDK metadata strings will be read without fault protection");
+                }
+                return false;
+            }
+            return true;   // unreadable (EFAULT): keep what was read (usually "")
+        }
+        int unknown = 0;
+        g_vm_read_state.compare_exchange_strong(unknown, 1);
+        const char* nul = static_cast<const char*>(memchr(buf, '\0', static_cast<size_t>(n)));
+        if (nul) {
+            out.append(buf, static_cast<size_t>(nul - buf));
+            return true;
+        }
+        out.append(buf, static_cast<size_t>(n));
+        addr += static_cast<uintptr_t>(n);
+        if (static_cast<size_t>(n) < want) return true;
+    }
+    return true;   // truncated at max_len
+}
+#endif
+
+// Length of a fixed-size char array field, not trusting NUL termination.
+template <size_t N>
+string boundedArrayString(const char (&field)[N]) {
+    return string(field, strnlen(field, N));
+}
+
+}  // namespace
+
+string safeCopyCString(const char* p, size_t max_len) {
+    if (!p || reinterpret_cast<uintptr_t>(p) <= kMinValidAddress || max_len == 0) {
+        return "";
+    }
+#if defined(__linux__)
+    string out;
+    if (faultSafeCopy(p, max_len, out)) return out;
+#endif
+    return string(p, strnlen(p, max_len));
+}
+
 AiTargetLanguage::AiTargetLanguage(const ai_target_lan& atl)
     : lid_(atl.lid),
       tone_id_(atl.toneid),
-      voice_id_(atl.voice_id),
-      engine_(atl.engine) {}
+      voice_id_(boundedArrayString(atl.voice_id)),
+      engine_(boundedArrayString(atl.engine)) {
+#if RTMS_SDK_HAS_OPTIONS
+    // Out-of-range counts mean the field was not populated: report no ids.
+    const int capacity = static_cast<int>(std::size(atl.user_ids));
+    if (atl.user_id_size > 0 && atl.user_id_size <= capacity) {
+        user_ids_.assign(atl.user_ids, atl.user_ids + atl.user_id_size);
+    }
+#endif
+}
 
 int AiTargetLanguage::lid() const { return lid_; }
 int AiTargetLanguage::toneId() const { return tone_id_; }
 string AiTargetLanguage::voiceId() const { return voice_id_; }
 string AiTargetLanguage::engine() const { return engine_; }
+const vector<uint32_t>& AiTargetLanguage::userIds() const { return user_ids_; }
 
 AiInterpreter::AiInterpreter(const ai_interpreter& aii)
     : lid_(aii.lid),
       timestamp_(aii.timestamp),
       channel_num_(aii.channel_num),
-      sample_rate_(aii.sample_rate) {
-    int count = (aii.target_size > 0 && aii.target_size < 100) ? aii.target_size : 0;
+      sample_rate_(aii.sample_rate),
+#if RTMS_SDK_HAS_OPTIONS
+      voice_clone_consent_(aii.voice_clone_consent)
+#else
+      voice_clone_consent_(0)
+#endif
+{
+    // A full array (target_size == capacity) is valid; out-of-range values
+    // mean the struct was not populated for this media type.
+    const int capacity = static_cast<int>(std::size(aii.atl));
+    int count = (aii.target_size > 0 && aii.target_size <= capacity) ? aii.target_size : 0;
     targets_.reserve(count);
     for (int i = 0; i < count; ++i)
         targets_.emplace_back(aii.atl[i]);
@@ -38,17 +144,22 @@ int AiInterpreter::lid() const { return lid_; }
 uint64_t AiInterpreter::timestamp() const { return timestamp_; }
 int AiInterpreter::channelNum() const { return channel_num_; }
 int AiInterpreter::sampleRate() const { return sample_rate_; }
+int AiInterpreter::voiceCloneConsent() const { return voice_clone_consent_; }
 const vector<AiTargetLanguage>& AiInterpreter::targets() const { return targets_; }
 
 Metadata::Metadata(const rtms_metadata& metadata)
-    : user_name_(metadata.user_name ? metadata.user_name : ""),
+    : user_name_(safeCopyCString(metadata.user_name)),
       user_id_(metadata.user_id),
+#if RTMS_SDK_HAS_OPTIONS
+      channel_id_(safeCopyCString(metadata.channel_id, 1024)),
+#endif
       start_ts_(metadata.start_ts),
       end_ts_(metadata.end_ts),
       ai_interpreter_(metadata.aii) {}
 
 string Metadata::userName() const { return user_name_; }
 int Metadata::userId() const { return user_id_; }
+string Metadata::channelId() const { return channel_id_; }
 uint64_t Metadata::startTs() const { return start_ts_; }
 uint64_t Metadata::endTs() const { return end_ts_; }
 const AiInterpreter& Metadata::aiInterpreter() const { return ai_interpreter_; }
@@ -509,7 +620,11 @@ Client::Client()
       enabled_media_types_(0),
       media_params_updated_(false),
       sdk_opened_(false),
-      join_confirmed_(false) {
+      join_confirmed_(false),
+      transport_protocol_(0),
+      message_format_(0),
+      ale_(false),
+      ale_set_(false) {
     sdk_ = rtms_sdk_provider::instance()->create_sdk();
     if (!sdk_) {
         throw Exception(RTMS_SDK_FAILURE, "Failed to allocate RTMS SDK instance");
@@ -523,99 +638,225 @@ Client::~Client() {
             sdk_ = nullptr;
         }
     } catch (const exception& e) {
-        cerr << "Error during Client destruction: " << e.what() << endl;
+        RTMS_LOG(Error, "core", log_stream_id_, "Error during Client destruction: " << e.what());
     }
 }
+
+namespace {
+
+string joinInts(const std::vector<int>& values) {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (i) oss << ",";
+        oss << values[i];
+    }
+    oss << "]";
+    return oss.str();
+}
+
+const char* sdkResultName(int result) {
+    switch (result) {
+        case RTMS_SDK_OK: return "RTMS_SDK_OK";
+        case RTMS_SDK_FAILURE: return "RTMS_SDK_FAILURE";
+        case RTMS_SDK_TIMEOUT: return "RTMS_SDK_TIMEOUT";
+        case RTMS_SDK_NOT_EXIST: return "RTMS_SDK_NOT_EXIST";
+        case RTMS_SDK_WRONG_TYPE: return "RTMS_SDK_WRONG_TYPE";
+        case RTMS_SDK_INVALID_STATUS: return "RTMS_SDK_INVALID_STATUS";
+        case RTMS_SDK_INVALID_ARGS: return "RTMS_SDK_INVALID_ARGS";
+        default: return "UNKNOWN";
+    }
+}
+
+// Event ids are sent to the RTMS server as unsigned integers. Flag values that
+// are certain or likely to be rejected; they are still sent (behaviour is
+// unchanged) so that server-side validation remains the source of truth.
+void warnOnSuspiciousEventIds(const std::vector<int>& events, const string& stream_id) {
+    for (int event : events) {
+        if (event < 0) {
+            RTMS_LOG(Warn, "events", stream_id, "event id " << event
+                     << " is negative; the RTMS server requires unsigned event types and may reject the whole subscription");
+        } else if (event == static_cast<int>(EVENT_TYPE::UNDEFINED)) {
+            RTMS_LOG(Warn, "events", stream_id, "event id 0 (UNDEFINED) is not a subscribable event");
+        } else if (event == static_cast<int>(EVENT_TYPE::FIRST_PACKET_TIMESTAMP) ||
+                   event == static_cast<int>(EVENT_TYPE::MEDIA_CONNECTION_INTERRUPTED)) {
+            RTMS_LOG(Debug, "events", stream_id, "event id " << event
+                     << " may be delivered without a subscription; if other subscribed events never arrive, "
+                        "try subscribing without it (see ZM_RTMS_LOG_LEVEL=trace output)");
+        }
+    }
+}
+
+}  // namespace
+
+namespace {
+// The Linux RTMS SDK writes rotating log files to ./logs relative to the
+// working directory and reports "failed to open file ... errno = 2" when it is
+// missing (#121). The SDK has no API to change or disable this, so creating
+// the directory is opt-in: ZM_RTMS_SDK_LOG_FILES=true (files can grow to
+// several hundred MB). Without it, behaviour is unchanged.
+void prepareSdkLogDirectory() {
+#if defined(__linux__)
+    const char* opt_in = std::getenv("ZM_RTMS_SDK_LOG_FILES");
+    if (!opt_in || std::string(opt_in) != "true") return;
+    std::error_code ec;
+    std::filesystem::create_directories("logs", ec);
+    if (ec) {
+        RTMS_LOG(Warn, "core", "", "ZM_RTMS_SDK_LOG_FILES=true but ./logs could not be created: " << ec.message());
+    } else {
+        RTMS_LOG(Debug, "core", "", "SDK file logging enabled in " << std::filesystem::absolute("logs").string());
+    }
+#endif
+}
+}  // namespace
 
 void Client::initialize(const string& ca_path, int is_verify_cert, const char* agent) {
     if (agent && agent[0] != '\0') {
         g_agent = agent;
     }
+    prepareSdkLogDirectory();
+    RTMS_LOG(Debug, "core", "", "initialize ca=" << (ca_path.empty() ? "(system default)" : ca_path)
+             << " verify_cert=" << is_verify_cert << " agent=" << (agent ? agent : "")
+             << " platform=" << platformName() << " sdk_options_api=" << RTMS_SDK_HAS_OPTIONS);
     int result = rtms_sdk_provider::instance()->init(
         ca_path.empty() ? nullptr : ca_path.c_str(),
         is_verify_cert != 0
     );
     if (result != RTMS_SDK_OK) {
+        RTMS_LOG(Error, "core", "", "SDK init failed rc=" << result << " (" << sdkResultName(result) << ")");
         throw Exception(result, "Failed to initialize RTMS SDK");
     }
 }
 
 void Client::uninitialize() {
+    RTMS_LOG(Debug, "core", "", "uninitialize");
     rtms_sdk_provider::instance()->uninit();
 }
 
-void Client::configure(const MediaParams& params, int media_types, bool enable_application_layer_encryption, bool apply_defaults) {
+const char* Client::platformName() {
+#if defined(__APPLE__)
+#  if defined(__aarch64__) || defined(__arm64__)
+    return "darwin-arm64";
+#  else
+    return "darwin-x64";
+#  endif
+#elif defined(__linux__)
+#  if defined(__aarch64__)
+    return "linux-arm64";
+#  else
+    return "linux-x64";
+#  endif
+#else
+    return "unknown";
+#endif
+}
+
+bool Client::sdkSupportsOptions() { return RTMS_SDK_HAS_OPTIONS != 0; }
+bool Client::sdkSupportsChat() { return RTMS_SDK_HAS_OPTIONS != 0; }
+bool Client::sdkSupportsChannelId() { return RTMS_SDK_HAS_OPTIONS != 0; }
+
+void Client::requireSdk(const char* operation) const {
+    if (!sdk_) {
+        throw Exception(RTMS_SDK_INVALID_STATUS,
+                        string(operation) + " failed: client has been released (create a new Client)");
+    }
+}
+
+void Client::requireNotJoined(const char* operation) const {
+    if (sdk_opened_) {
+        throw Exception(RTMS_SDK_INVALID_STATUS, string(operation) + " must be called before join()");
+    }
+}
+
+void Client::configure(const MediaParams& params, int media_types) {
     // Always store the configuration so join() can apply it later
     media_params_ = params;
     enabled_media_types_ = media_types;
     media_params_updated_ = true;
+    applyMediaConfig(/*apply_defaults=*/true);
+}
 
+void Client::applyMediaConfig(bool apply_defaults) {
     // Don't call sdk_->config() until sdk_->open() has been called in join().
     // Calling config() before open() (e.g. from setOnVideoData) hangs for VIDEO.
-    if (!sdk_opened_) return;
+    if (!sdk_ || !sdk_opened_) return;
+
+    const int media_types = enabled_media_types_;
 
     // If a media type is enabled but no params were provided, fill in defaults.
     // Skip when called from setAudioParams/setVideoParams/setDeskshareParams (apply_defaults=false).
     if (apply_defaults) {
         if ((media_types & MediaType::AUDIO) && !media_params_.hasAudioParams()) {
-#ifdef RTMS_DEBUG
-            cerr << "[DEBUG CONFIG] Audio enabled but no params set, using defaults (OPUS/AUDIO_MULTI_STREAMS)" << endl;
-#endif
+            RTMS_LOG(Debug, "config", log_stream_id_, "audio enabled without params; using defaults (OPUS/48k/stereo/AUDIO_MULTI_STREAMS)");
             media_params_.setAudioParams(AudioParams());
         }
         if ((media_types & MediaType::VIDEO) && !media_params_.hasVideoParams()) {
-#ifdef RTMS_DEBUG
-            cerr << "[DEBUG CONFIG] Video enabled but no params set, using defaults (H264/HD/30fps)" << endl;
-#endif
+            RTMS_LOG(Debug, "config", log_stream_id_, "video enabled without params; using defaults (H264/HD/30fps)");
             media_params_.setVideoParams(VideoParams());
         }
         if ((media_types & MediaType::DESKSHARE) && !media_params_.hasDeskshareParams()) {
-#ifdef RTMS_DEBUG
-            cerr << "[DEBUG CONFIG] Deskshare enabled but no params set, using defaults (H264/HD/30fps)" << endl;
-#endif
+            RTMS_LOG(Debug, "config", log_stream_id_, "deskshare enabled without params; using defaults (H264/HD/30fps)");
             media_params_.setDeskshareParams(DeskshareParams());
         }
     }
 
-    if (!media_params_.hasAudioParams() && !media_params_.hasVideoParams() &&
-        !media_params_.hasDeskshareParams() && !media_params_.hasTranscriptParams()) {
-#ifdef RTMS_DEBUG
-        cerr << "[DEBUG CONFIG] Calling config with NULL params, media_types=" << media_types << endl;
+    auto callConfig = [this](media_parameters* params, int types) {
+#if RTMS_SDK_HAS_OPTIONS
+        // 2026-11 SDK: ALE moved to set_option(); config() takes feature_ids.
+        return sdk_->config(params, types, FEATURE_RTMS_APP);
+#else
+        return sdk_->config(params, types, ale_ ? 1 : 0, FEATURE_RTMS_APP);
 #endif
-        int result = sdk_->config(nullptr, media_types, enable_application_layer_encryption ? 1 : 0);
-        throwIfError(result, "configure with null params");
-        return;
+    };
+
+    const bool no_params = !media_params_.hasAudioParams() && !media_params_.hasVideoParams() &&
+                           !media_params_.hasDeskshareParams() && !media_params_.hasTranscriptParams();
+
+    // RAII owner so every heap-allocated native param is freed on all paths.
+    struct NativeParamsOwner {
+        media_parameters native{};
+        ~NativeParamsOwner() {
+            delete native.audio_param;
+            delete native.video_param;
+            delete native.ds_param;
+            delete native.tr_param;
+        }
+    } owner;
+    if (!no_params) {
+        owner.native = media_params_.toNative();
     }
+    media_parameters* native_ptr = no_params ? nullptr : &owner.native;
 
-    media_parameters native_params = media_params_.toNative();
+    RTMS_LOG(Trace, "config", log_stream_id_, "config media_types=" << media_types
+             << (no_params ? " params=NULL" : "")
+             << (owner.native.audio_param ? " audio{codec=" + std::to_string(owner.native.audio_param->codec) +
+                    ",rate=" + std::to_string(owner.native.audio_param->sample_rate) +
+                    ",ch=" + std::to_string(owner.native.audio_param->channel) +
+                    ",data_opt=" + std::to_string(owner.native.audio_param->data_opt) + "}" : string())
+             << (owner.native.video_param ? " video{codec=" + std::to_string(owner.native.video_param->codec) +
+                    ",res=" + std::to_string(owner.native.video_param->resolution) +
+                    ",fps=" + std::to_string(owner.native.video_param->fps) +
+                    ",data_opt=" + std::to_string(owner.native.video_param->data_opt) + "}" : string())
+             << (owner.native.tr_param ? " transcript{src_language=" + std::to_string(owner.native.tr_param->src_language) +
+                    ",enable_lid=" + std::to_string(owner.native.tr_param->enable_lid) + "}" : string()));
 
-#ifdef RTMS_DEBUG
-    cerr << "[DEBUG CONFIG] Calling config with params, media_types=" << media_types << endl;
-    if (native_params.audio_param) {
-        cerr << "[DEBUG CONFIG] audio_param: data_opt=" << native_params.audio_param->data_opt
-             << " content_type=" << native_params.audio_param->content_type
-             << " codec=" << native_params.audio_param->codec << endl;
-    } else {
-        cerr << "[DEBUG CONFIG] audio_param is NULL" << endl;
+    int result = callConfig(native_ptr, media_types);
+
+#if RTMS_SDK_HAS_OPTIONS
+    // Chat has no native params in media_parameters. If the SDK/server rejects
+    // the CHAT bit, don't let that take down audio/video/transcript.
+    if (result != RTMS_SDK_OK && (media_types & MediaType::CHAT) && (media_types & ~MediaType::CHAT)) {
+        RTMS_LOG(Warn, "config", log_stream_id_, "config with CHAT failed rc=" << result << " ("
+                 << sdkResultName(result) << "); retrying without chat so other media keep streaming");
+        result = callConfig(native_ptr, media_types & ~MediaType::CHAT);
     }
 #endif
 
-    int result = sdk_->config(&native_params, media_types, enable_application_layer_encryption ? 1 : 0);
-
-    if (native_params.audio_param) {
-        delete native_params.audio_param;
+    if (result != RTMS_SDK_OK) {
+        RTMS_LOG(Warn, "config", log_stream_id_, "config failed rc=" << result << " (" << sdkResultName(result)
+                 << ") media_types=" << media_types);
     }
-    if (native_params.video_param) {
-        delete native_params.video_param;
-    }
-    if (native_params.ds_param) {
-        delete native_params.ds_param;
-    }
-    if (native_params.tr_param) {
-        delete native_params.tr_param;
-    }
-
-    throwIfError(result, "configure");
+    throwIfError(result, no_params ? "configure with null params" : "configure");
 }
 
 void Client::enableVideo(bool enable) {
@@ -634,22 +875,123 @@ void Client::enableDeskshare(bool enable) {
     updateMediaConfiguration(MediaType::DESKSHARE, enable);
 }
 
+void Client::enableChat(bool enable) {
+#if RTMS_SDK_HAS_OPTIONS
+    updateMediaConfiguration(MediaType::CHAT, enable);
+#else
+    if (enable) {
+        RTMS_LOG(Warn, "core", log_stream_id_, "chat data is not supported by the RTMS SDK on this platform ("
+                 << platformName() << "); enableChat(true) has no effect");
+    }
+#endif
+}
+
 void Client::updateMediaConfiguration(int mediaType, bool enable) {
 
     if (enable) {
         enabled_media_types_ |= mediaType;
     } else {
-        enabled_media_types_ &= mediaType;
+        enabled_media_types_ &= ~mediaType;
     }
 
     if (sdk_ && sdk_opened_) {
         try {
-            configure(media_params_, enabled_media_types_, false);
+            applyMediaConfig(/*apply_defaults=*/true);
         } catch (const Exception& e) {
-            cerr << "Warning: Failed to update media configuration: " << e.what() << endl;
+            RTMS_LOG(Warn, "config", log_stream_id_, "Failed to update media configuration: " << e.what());
         }
     }
 }
+
+// ---- Connection options -----------------------------------------------------
+
+void Client::validateTransportProtocol(int protocol) {
+    if (protocol != static_cast<int>(TRANSPORT_PROTOCOL::WEBSOCKET) &&
+        protocol != static_cast<int>(TRANSPORT_PROTOCOL::SRT)) {
+        throw Exception(RTMS_SDK_INVALID_ARGS,
+                        "Invalid transport protocol " + std::to_string(protocol) +
+                        ": expected TransportProtocol.WEBSOCKET (1) or TransportProtocol.SRT (5)");
+    }
+#if !RTMS_SDK_HAS_OPTIONS
+    if (protocol != static_cast<int>(TRANSPORT_PROTOCOL::WEBSOCKET)) {
+        throw Exception(RTMS_SDK_NOT_EXIST,
+                        string("SRT transport is not supported by the RTMS SDK on this platform (") +
+                        platformName() + ")");
+    }
+#endif
+}
+
+void Client::validateMessageFormat(int format) {
+    if (format != static_cast<int>(MESSAGE_FORMAT::JSON) &&
+        format != static_cast<int>(MESSAGE_FORMAT::PROTOBUF)) {
+        throw Exception(RTMS_SDK_INVALID_ARGS,
+                        "Invalid message format " + std::to_string(format) +
+                        ": expected MessageFormat.JSON (1) or MessageFormat.PROTOBUF (2)");
+    }
+#if !RTMS_SDK_HAS_OPTIONS
+    if (format != static_cast<int>(MESSAGE_FORMAT::JSON)) {
+        throw Exception(RTMS_SDK_NOT_EXIST,
+                        string("Protobuf message format is not supported by the RTMS SDK on this platform (") +
+                        platformName() + ")");
+    }
+#endif
+}
+
+void Client::validateProxyCompatibility(int protocol, const string& proxy_type) {
+    if (protocol == static_cast<int>(TRANSPORT_PROTOCOL::SRT) && !proxy_type.empty()) {
+        throw Exception(RTMS_SDK_INVALID_ARGS,
+                        "SRT transport cannot be combined with a proxy (setProxy); "
+                        "use TransportProtocol.WEBSOCKET or remove the proxy");
+    }
+}
+
+void Client::setTransportProtocol(int protocol) {
+    requireSdk("setTransportProtocol");
+    requireNotJoined("setTransportProtocol");
+    validateTransportProtocol(protocol);
+    validateProxyCompatibility(protocol, proxy_type_);
+    transport_protocol_ = protocol;
+    RTMS_LOG(Debug, "config", log_stream_id_, "transport protocol set to " << protocol);
+}
+
+void Client::setMessageFormat(int format) {
+    requireSdk("setMessageFormat");
+    requireNotJoined("setMessageFormat");
+    validateMessageFormat(format);
+    message_format_ = format;
+    RTMS_LOG(Debug, "config", log_stream_id_, "message format set to " << format);
+}
+
+void Client::setApplicationLayerEncryption(bool enable) {
+    requireSdk("setApplicationLayerEncryption");
+    requireNotJoined("setApplicationLayerEncryption");
+    ale_ = enable;
+    ale_set_ = true;
+    RTMS_LOG(Debug, "config", log_stream_id_, "application-layer encryption " << (enable ? "enabled" : "disabled"));
+}
+
+int Client::transportProtocol() const { return transport_protocol_; }
+int Client::messageFormat() const { return message_format_; }
+bool Client::applicationLayerEncryption() const { return ale_; }
+
+void Client::applyConnectionOptions() {
+#if RTMS_SDK_HAS_OPTIONS
+    auto apply = [this](int key, int value, const char* name) {
+        int v = value;
+        int result = sdk_->set_option(key, &v);
+        RTMS_LOG(Debug, "config", log_stream_id_, "set_option " << name << "=" << value
+                 << " rc=" << result << " (" << sdkResultName(result) << ")");
+        throwIfError(result, string("set_option(") + name + ")");
+    };
+    if (ale_set_) apply(RTMS_FEATURE_OPT_ALE, ale_ ? 1 : 0, "ALE");
+    if (transport_protocol_) apply(RTMS_FEATURE_OPT_TRANSMIT_PROTOCOL, transport_protocol_, "TRANSMIT_PROTOCOL");
+    if (message_format_) apply(RTMS_FEATURE_OPT_MESSAGE_FORMAT, message_format_, "MESSAGE_FORMAT");
+#endif
+    // Legacy SDK: ALE is passed through config(); transport/format can only be
+    // the defaults (enforced by the validators), so there is nothing to apply.
+}
+
+// ---- Callback registration ----------------------------------------------------
 
 void Client::setOnJoinConfirm(JoinConfirmFn callback) {
     lock_guard<mutex> lock(mutex_);
@@ -666,6 +1008,7 @@ void Client::setOnUserUpdate(UserUpdateFn callback) {
         lock_guard<mutex> lock(mutex_);
         user_update_callback_ = std::move(callback);
     }
+    RTMS_LOG(Debug, "events", log_stream_id_, "onUserUpdate registered; auto-subscribing [2,3,4]");
     subscribeEvent({
         (int)EVENT_TYPE::ACTIVE_SPEAKER_CHANGE,
         (int)EVENT_TYPE::PARTICIPANT_JOIN,
@@ -674,31 +1017,50 @@ void Client::setOnUserUpdate(UserUpdateFn callback) {
 }
 
 void Client::setOnDeskshareData(DsDataFn callback){
-    lock_guard<mutex> lock(mutex_);
-    ds_data_callback_ = std::move(callback);
-
+    {
+        lock_guard<mutex> lock(mutex_);
+        ds_data_callback_ = std::move(callback);
+    }
     updateMediaConfiguration(MediaType::DESKSHARE);
 }
 
 void Client::setOnAudioData(AudioDataFn callback) {
-    lock_guard<mutex> lock(mutex_);
-    audio_data_callback_ = std::move(callback);
-
+    {
+        lock_guard<mutex> lock(mutex_);
+        audio_data_callback_ = std::move(callback);
+    }
     updateMediaConfiguration(MediaType::AUDIO);
 }
 
 void Client::setOnVideoData(VideoDataFn callback) {
-    lock_guard<mutex> lock(mutex_);
-    video_data_callback_ = std::move(callback);
-
+    {
+        lock_guard<mutex> lock(mutex_);
+        video_data_callback_ = std::move(callback);
+    }
     updateMediaConfiguration(MediaType::VIDEO);
 }
 
 void Client::setOnTranscriptData(TranscriptDataFn callback) {
-    lock_guard<mutex> lock(mutex_);
-    transcript_data_callback_ = std::move(callback);
-
+    {
+        lock_guard<mutex> lock(mutex_);
+        transcript_data_callback_ = std::move(callback);
+    }
     updateMediaConfiguration(MediaType::TRANSCRIPT);
+}
+
+bool Client::setOnChatData(ChatDataFn callback) {
+    {
+        lock_guard<mutex> lock(mutex_);
+        chat_data_callback_ = std::move(callback);
+    }
+#if RTMS_SDK_HAS_OPTIONS
+    updateMediaConfiguration(MediaType::CHAT);
+    return true;
+#else
+    RTMS_LOG(Warn, "core", log_stream_id_, "chat data is not supported by the RTMS SDK on this platform ("
+             << platformName() << "); the onChatData callback will not fire");
+    return false;
+#endif
 }
 
 void Client::setOnLeave(LeaveFn callback) {
@@ -711,13 +1073,15 @@ void Client::setOnEventEx(EventExFn callback) {
     event_ex_callback_ = std::move(callback);
 }
 
+// ---- Event subscriptions --------------------------------------------------------
+
 void Client::subscribeEvent(const std::vector<int>& events) {
     if (events.empty()) return;
-    if (!sdk_) {
-        throw Exception(RTMS_SDK_INVALID_STATUS, "SDK not initialized");
-    }
+    requireSdk("subscribeEvent");
 
-    lock_guard<mutex> lock(mutex_);
+    warnOnSuspiciousEventIds(events, log_stream_id_);
+
+    std::unique_lock<mutex> lock(mutex_);
 
     // If not yet joined, queue the subscriptions for later
     if (!join_confirmed_) {
@@ -728,15 +1092,21 @@ void Client::subscribeEvent(const std::vector<int>& events) {
                 pending_event_subscriptions_.push_back(event);
             }
         }
+        RTMS_LOG(Trace, "events", log_stream_id_, "subscribe " << joinInts(events)
+                 << " queued until join confirm; pending=" << joinInts(pending_event_subscriptions_));
         return;
     }
 
     // Already joined - subscribe immediately (release lock first to avoid holding during SDK call)
-    mutex_.unlock();
+    lock.unlock();
     int result = sdk_->subscribe_event(const_cast<int*>(events.data()), static_cast<int>(events.size()));
-    mutex_.lock();
+    RTMS_LOG(Trace, "events", log_stream_id_, "subscribe_event " << joinInts(events)
+             << " rc=" << result << " (" << sdkResultName(result) << ")");
+    lock.lock();
 
     if (result != RTMS_SDK_OK) {
+        RTMS_LOG(Warn, "events", log_stream_id_, "subscribe_event " << joinInts(events)
+                 << " failed rc=" << result << " (" << sdkResultName(result) << ")");
         throw Exception(result, "subscribe_event failed");
     }
 
@@ -750,11 +1120,27 @@ void Client::subscribeEvent(const std::vector<int>& events) {
 
 void Client::unsubscribeEvent(const std::vector<int>& events) {
     if (events.empty()) return;
-    if (!sdk_) {
-        throw Exception(RTMS_SDK_INVALID_STATUS, "SDK not initialized");
+    requireSdk("unsubscribeEvent");
+
+    {
+        lock_guard<mutex> lock(mutex_);
+        if (!join_confirmed_) {
+            // Not joined yet: just drop the events from the pending queue so
+            // they are never subscribed.
+            for (int event : events) {
+                pending_event_subscriptions_.erase(
+                    std::remove(pending_event_subscriptions_.begin(), pending_event_subscriptions_.end(), event),
+                    pending_event_subscriptions_.end());
+            }
+            RTMS_LOG(Trace, "events", log_stream_id_, "unsubscribe " << joinInts(events)
+                     << " before join confirm; pending=" << joinInts(pending_event_subscriptions_));
+            return;
+        }
     }
 
     int result = sdk_->unsubscribe_event(const_cast<int*>(events.data()), static_cast<int>(events.size()));
+    RTMS_LOG(Trace, "events", log_stream_id_, "unsubscribe_event " << joinInts(events)
+             << " rc=" << result << " (" << sdkResultName(result) << ")");
     throwIfError(result, "unsubscribe_event");
 
     // Remove from tracked events
@@ -767,6 +1153,23 @@ void Client::unsubscribeEvent(const std::vector<int>& events) {
     }
 }
 
+std::vector<int> Client::subscribedEvents() const {
+    lock_guard<mutex> lock(mutex_);
+    return subscribed_events_;
+}
+
+std::vector<int> Client::pendingEvents() const {
+    lock_guard<mutex> lock(mutex_);
+    return pending_event_subscriptions_;
+}
+
+std::vector<int> Client::failedSubscriptions() const {
+    lock_guard<mutex> lock(mutex_);
+    return failed_event_subscriptions_;
+}
+
+// ---- Media params -------------------------------------------------------------
+
 void Client::setDeskshareParams(const DeskshareParams& ds_params)
 {
     // Validate before setting (throws on invalid params)
@@ -775,12 +1178,12 @@ void Client::setDeskshareParams(const DeskshareParams& ds_params)
     media_params_.setDeskshareParams(ds_params);
 
     // If deskshare is already enabled, reconfigure with the new params
-    // Pass apply_defaults=false to avoid filling in defaults for other media types
+    // without filling in defaults for other media types
     if (enabled_media_types_ & MediaType::DESKSHARE) {
         try {
-            configure(media_params_, enabled_media_types_, false, false);
+            applyMediaConfig(/*apply_defaults=*/false);
         } catch (const Exception& e) {
-            cerr << "Warning: Failed to reconfigure deskshare params: " << e.what() << endl;
+            RTMS_LOG(Warn, "config", log_stream_id_, "Failed to reconfigure deskshare params: " << e.what());
         }
     }
 }
@@ -793,12 +1196,12 @@ void Client::setVideoParams(const VideoParams& video_params)
     media_params_.setVideoParams(video_params);
 
     // If video is already enabled, reconfigure with the new params
-    // Pass apply_defaults=false to avoid filling in defaults for other media types
+    // without filling in defaults for other media types
     if (enabled_media_types_ & MediaType::VIDEO) {
         try {
-            configure(media_params_, enabled_media_types_, false, false);
+            applyMediaConfig(/*apply_defaults=*/false);
         } catch (const Exception& e) {
-            cerr << "Warning: Failed to reconfigure video params: " << e.what() << endl;
+            RTMS_LOG(Warn, "config", log_stream_id_, "Failed to reconfigure video params: " << e.what());
         }
     }
 }
@@ -811,12 +1214,12 @@ void Client::setAudioParams(const AudioParams& audio_params)
     media_params_.setAudioParams(audio_params);
 
     // If audio is already enabled, reconfigure with the new params
-    // Pass apply_defaults=false to avoid filling in defaults for other media types
+    // without filling in defaults for other media types
     if (enabled_media_types_ & MediaType::AUDIO) {
         try {
-            configure(media_params_, enabled_media_types_, false, false);
+            applyMediaConfig(/*apply_defaults=*/false);
         } catch (const Exception& e) {
-            cerr << "Warning: Failed to reconfigure audio params: " << e.what() << endl;
+            RTMS_LOG(Warn, "config", log_stream_id_, "Failed to reconfigure audio params: " << e.what());
         }
     }
 }
@@ -828,24 +1231,32 @@ void Client::setTranscriptParams(const TranscriptParams& transcript_params)
     // If transcript is already enabled, reconfigure with the new params
     if (enabled_media_types_ & MediaType::TRANSCRIPT) {
         try {
-            configure(media_params_, enabled_media_types_, false, false);
+            applyMediaConfig(/*apply_defaults=*/false);
         } catch (const Exception& e) {
-            cerr << "Warning: Failed to reconfigure transcript params: " << e.what() << endl;
+            RTMS_LOG(Warn, "config", log_stream_id_, "Failed to reconfigure transcript params: " << e.what());
         }
     }
 }
 
 void Client::setProxy(const string& proxy_type, const string& proxy_url)
 {
+    requireSdk("setProxy");
+    validateProxyCompatibility(transport_protocol_, proxy_type);
     int result = sdk_->set_proxy(proxy_type.c_str(), proxy_url.c_str());
+    // Never log the proxy URL: it may embed credentials.
+    RTMS_LOG(Debug, "config", log_stream_id_, "set_proxy type=" << proxy_type << " rc=" << result);
     if (result != 0) {
         throw Exception(result, "setProxy failed: Operation failed");
     }
+    proxy_type_ = proxy_type;
 }
 
 void Client::subscribeVideo(int user_id, bool subscribe)
 {
+    requireSdk("subscribeVideo");
     int result = sdk_->send_subscript_video(user_id, subscribe);
+    RTMS_LOG(Debug, "video", log_stream_id_, "send_subscript_video user_id=" << user_id
+             << " subscribe=" << subscribe << " rc=" << result);
     throwIfError(result, "subscribeVideo");
 }
 
@@ -855,6 +1266,7 @@ void Client::setOnParticipantVideo(ParticipantVideoFn callback)
         lock_guard<mutex> lock(mutex_);
         participant_video_callback_ = std::move(callback);
     }
+    RTMS_LOG(Debug, "events", log_stream_id_, "onParticipantVideo registered; auto-subscribing [8,9]");
     subscribeEvent({
         (int)EVENT_TYPE::PARTICIPANT_VIDEO_ON,
         (int)EVENT_TYPE::PARTICIPANT_VIDEO_OFF,
@@ -867,12 +1279,28 @@ void Client::setOnVideoSubscribed(VideoSubscribedFn callback)
     video_subscribed_callback_ = std::move(callback);
 }
 
+// ---- Lifecycle ------------------------------------------------------------------
+
 void Client::join(const string& meeting_uuid, const string& rtms_stream_id,
                     const string& signature, const string& server_url, int timeout) {
+    requireSdk("join");
+    log_stream_id_ = rtms_stream_id;
+
+    // Never log the signature itself.
+    RTMS_LOG(Debug, "core", log_stream_id_, "join meeting_uuid=" << meeting_uuid
+             << " server_url=" << server_url << " timeout=" << timeout
+             << " signature_len=" << signature.size()
+             << " media_types=" << enabled_media_types_
+             << " pending_events=" << joinInts(pendingEvents()));
+
     // Register this client as the sink — replaces the old static callback registry
     int result = sdk_->open(this);
+    RTMS_LOG(Trace, "core", log_stream_id_, "open rc=" << result << " (" << sdkResultName(result) << ")");
     throwIfError(result, "open");
     sdk_opened_ = true;
+
+    // Connection options must be applied before sdk_->join().
+    applyConnectionOptions();
 
     // Apply any media configuration that was registered before join() via
     // setOnAudioData / setOnVideoData / setVideoParams etc. Those calls stored
@@ -880,14 +1308,15 @@ void Client::join(const string& meeting_uuid, const string& rtms_stream_id,
     // sdk_->config() call until now (after open).
     if (enabled_media_types_ > 0) {
         try {
-            configure(media_params_, enabled_media_types_, false);
+            applyMediaConfig(/*apply_defaults=*/true);
         } catch (const Exception& e) {
-            cerr << "Warning: Failed to configure media types before join: " << e.what() << endl;
+            RTMS_LOG(Warn, "config", log_stream_id_, "Failed to configure media types before join: " << e.what());
         }
     }
 
     result = sdk_->join(meeting_uuid.c_str(), rtms_stream_id.c_str(),
                         signature.c_str(), server_url.c_str(), timeout);
+    RTMS_LOG(Debug, "core", log_stream_id_, "sdk join rc=" << result << " (" << sdkResultName(result) << ")");
     throwIfError(result, "join");
 
     lock_guard<mutex> lock(mutex_);
@@ -896,7 +1325,13 @@ void Client::join(const string& meeting_uuid, const string& rtms_stream_id,
 }
 
 void Client::poll() {
+    // No-op after release(): a poll timer that outlives the session must not
+    // dereference a released SDK handle.
+    if (!sdk_) return;
     int result = sdk_->poll();
+    if (result != RTMS_SDK_OK) {
+        RTMS_LOG(Trace, "core", log_stream_id_, "poll rc=" << result << " (" << sdkResultName(result) << ")");
+    }
     throwIfError(result, "poll");
 }
 
@@ -906,7 +1341,11 @@ void Client::markClosed() {
 }
 
 void Client::release() {
-    sdk_->leave(0);
+    // Idempotent: a second release()/leave() is a no-op.
+    if (!sdk_) return;
+
+    int result = sdk_->leave(0);
+    RTMS_LOG(Debug, "core", log_stream_id_, "leave rc=" << result << " (" << sdkResultName(result) << ")");
 
     {
         lock_guard<mutex> lock(mutex_);
@@ -965,10 +1404,13 @@ void Client::processPendingSubscriptions() {
     if (pending_event_subscriptions_.empty()) return;
 
     // Process all pending subscriptions now that we're joined
-    int result = sdk_->subscribe_event(
+    int result = sdk_ ? sdk_->subscribe_event(
         const_cast<int*>(pending_event_subscriptions_.data()),
         static_cast<int>(pending_event_subscriptions_.size())
-    );
+    ) : RTMS_SDK_INVALID_STATUS;
+
+    RTMS_LOG(Trace, "events", log_stream_id_, "flush pending subscriptions "
+             << joinInts(pending_event_subscriptions_) << " rc=" << result << " (" << sdkResultName(result) << ")");
 
     if (result == RTMS_SDK_OK) {
         // Move pending to subscribed
@@ -978,129 +1420,227 @@ void Client::processPendingSubscriptions() {
                 subscribed_events_.push_back(event);
             }
         }
+    } else {
+        // Previously dropped silently. Keep a record so failures are observable.
+        RTMS_LOG(Warn, "events", log_stream_id_, "event subscription " << joinInts(pending_event_subscriptions_)
+                 << " was rejected by the SDK after join confirm (rc=" << result << " " << sdkResultName(result)
+                 << "); these events will not be delivered");
+        for (int event : pending_event_subscriptions_) {
+            if (std::find(failed_event_subscriptions_.begin(), failed_event_subscriptions_.end(), event) ==
+                failed_event_subscriptions_.end()) {
+                failed_event_subscriptions_.push_back(event);
+            }
+        }
     }
     pending_event_subscriptions_.clear();
 }
 
 // ============================================================================
 // rtms_sdk_sink virtual overrides
+//
+// User callbacks are copied under mutex_ and invoked WITHOUT holding it, so a
+// callback may call back into the client (e.g. subscribeEvent() from
+// onJoinConfirm) without self-deadlocking on the non-recursive mutex.
 // ============================================================================
 
 void Client::on_join_confirm(int reason) {
-    lock_guard<mutex> lock(mutex_);
+    JoinConfirmFn callback;
+    {
+        lock_guard<mutex> lock(mutex_);
 
-    // Mark as joined FIRST
-    join_confirmed_ = true;
+        // Mark as joined FIRST
+        join_confirmed_ = true;
 
-    // Process any pending event subscriptions before user callback
-    processPendingSubscriptions();
+        if (reason != 0) {
+            RTMS_LOG(Warn, "core", log_stream_id_, "join confirm reported failure reason=" << reason
+                     << "; pending subscriptions " << joinInts(pending_event_subscriptions_) << " are still flushed");
+        } else {
+            RTMS_LOG(Debug, "core", log_stream_id_, "join confirmed");
+        }
+
+        // Process any pending event subscriptions before user callback
+        processPendingSubscriptions();
+        callback = join_confirm_callback_;
+    }
 
     // Then invoke user callback
-    if (join_confirm_callback_) {
-        join_confirm_callback_(reason);
+    if (callback) {
+        callback(reason);
     }
 }
 
 void Client::on_session_update(int op, struct session_info* sess) {
-    if (sess) {
+    if (!sess) return;
+    SessionUpdateFn callback;
+    {
         lock_guard<mutex> lock(mutex_);
-        if (session_update_callback_) {
-            Session session(*sess);
-            session_update_callback_(op, session);
-        }
+        callback = session_update_callback_;
+    }
+    Session session(*sess);
+    RTMS_LOG(Debug, "session", log_stream_id_, "session update op=" << op << " session_id=" << session.sessionId()
+             << " status=" << session.status());
+    if (callback) {
+        callback(op, session);
     }
 }
 
 void Client::on_user_update(int op, struct participant_info* pi) {
-    if (pi) {
+    if (!pi) return;
+    UserUpdateFn callback;
+    {
         lock_guard<mutex> lock(mutex_);
-        if (user_update_callback_) {
-            Participant participant(*pi);
-            user_update_callback_(op, participant);
-        }
+        callback = user_update_callback_;
+    }
+    Participant participant(*pi);
+    RTMS_LOG(Trace, "events", log_stream_id_, "user update op=" << op << " participant_id=" << participant.id());
+    if (callback) {
+        callback(op, participant);
     }
 }
 
+namespace {
+// Logs the first frame of each media type at TRACE, so traces show that data
+// is flowing without flooding the log.
+void traceFirstFrame(std::atomic<bool>& seen, const char* media, const string& stream_id,
+                     int size, uint64_t timestamp, const Metadata& md) {
+    if (seen.load(std::memory_order_relaxed) || !::rtms::log::enabled(::rtms::log::Level::Trace)) return;
+    if (seen.exchange(true)) return;
+    RTMS_LOG(Trace, "media", stream_id, "first " << media << " frame size=" << size << " ts=" << timestamp
+             << " user_id=" << md.userId() << " user_name_len=" << md.userName().size()
+             << " channel_id_len=" << md.channelId().size());
+}
+std::atomic<bool> g_seen_audio{false}, g_seen_video{false}, g_seen_ds{false},
+                  g_seen_transcript{false};
+#if RTMS_SDK_HAS_OPTIONS
+std::atomic<bool> g_seen_chat{false};
+#endif
+}  // namespace
+
 void Client::on_ds_data(unsigned char* data_buf, int size, uint64_t timestamp, struct rtms_metadata* md) {
-    if (data_buf && size > 0 && md) {
+    if (!(data_buf && size > 0 && md)) return;
+    DsDataFn callback;
+    {
         lock_guard<mutex> lock(mutex_);
-        if (ds_data_callback_) {
-            vector<uint8_t> data(data_buf, data_buf + size);
-            Metadata metadata(*md);
-            ds_data_callback_(data, timestamp, metadata);
-        }
+        callback = ds_data_callback_;
     }
+    if (!callback) return;
+    vector<uint8_t> data(data_buf, data_buf + size);
+    Metadata metadata(*md);
+    traceFirstFrame(g_seen_ds, "deskshare", log_stream_id_, size, timestamp, metadata);
+    callback(data, timestamp, metadata);
 }
 
 void Client::on_audio_data(unsigned char* data_buf, int size, uint64_t timestamp, struct rtms_metadata* md) {
-    if (data_buf && size > 0 && md) {
-#ifdef RTMS_DEBUG
-        cerr << "[DEBUG AUDIO] md->user_id=" << md->user_id
-             << " md->user_name=" << (md->user_name ? md->user_name : "(null)") << endl;
-#endif
+    if (!(data_buf && size > 0 && md)) return;
+    AudioDataFn callback;
+    {
         lock_guard<mutex> lock(mutex_);
-        if (audio_data_callback_) {
-            vector<uint8_t> data(data_buf, data_buf + size);
-            Metadata metadata(*md);
-            audio_data_callback_(data, timestamp, metadata);
-        }
+        callback = audio_data_callback_;
     }
+    if (!callback) return;
+    vector<uint8_t> data(data_buf, data_buf + size);
+    Metadata metadata(*md);
+    traceFirstFrame(g_seen_audio, "audio", log_stream_id_, size, timestamp, metadata);
+    callback(data, timestamp, metadata);
 }
 
 void Client::on_video_data(unsigned char* data_buf, int size, uint64_t timestamp, struct rtms_metadata* md) {
-    if (data_buf && size > 0 && md) {
+    if (!(data_buf && size > 0 && md)) return;
+    VideoDataFn callback;
+    {
         lock_guard<mutex> lock(mutex_);
-        if (video_data_callback_) {
-            vector<uint8_t> data(data_buf, data_buf + size);
-            Metadata metadata(*md);
-            video_data_callback_(data, timestamp, metadata);
-        }
+        callback = video_data_callback_;
     }
+    if (!callback) return;
+    vector<uint8_t> data(data_buf, data_buf + size);
+    Metadata metadata(*md);
+    traceFirstFrame(g_seen_video, "video", log_stream_id_, size, timestamp, metadata);
+    callback(data, timestamp, metadata);
 }
 
 void Client::on_transcript_data(unsigned char* data_buf, int size, uint64_t timestamp, struct rtms_metadata* md) {
-    if (data_buf && size > 0 && md) {
-#ifdef RTMS_DEBUG
-        cerr << "[DEBUG TRANSCRIPT] md->user_id=" << md->user_id
-             << " md->user_name=" << (md->user_name ? md->user_name : "(null)") << endl;
-#endif
+    if (!(data_buf && size > 0 && md)) return;
+    TranscriptDataFn callback;
+    {
         lock_guard<mutex> lock(mutex_);
-        if (transcript_data_callback_) {
-            vector<uint8_t> data(data_buf, data_buf + size);
-            Metadata metadata(*md);
-            transcript_data_callback_(data, timestamp, metadata);
-        }
+        callback = transcript_data_callback_;
     }
+    if (!callback) return;
+    vector<uint8_t> data(data_buf, data_buf + size);
+    Metadata metadata(*md);
+    traceFirstFrame(g_seen_transcript, "transcript", log_stream_id_, size, timestamp, metadata);
+    callback(data, timestamp, metadata);
 }
 
+#if RTMS_SDK_HAS_OPTIONS
+void Client::on_chat_data(unsigned char* data_buf, int size, uint64_t timestamp, struct rtms_metadata* md) {
+    if (!(data_buf && size > 0)) return;
+    ChatDataFn callback;
+    {
+        lock_guard<mutex> lock(mutex_);
+        callback = chat_data_callback_;
+    }
+    if (!callback) return;
+    vector<uint8_t> data(data_buf, data_buf + size);
+    // The SDK team notes chat metadata is currently empty. It is passed
+    // through (read defensively) so integration tests can detect whether the
+    // SDK delivers initialized metadata for chat.
+    rtms_metadata empty{};
+    Metadata metadata(md ? *md : empty);
+    traceFirstFrame(g_seen_chat, "chat", log_stream_id_, size, timestamp, metadata);
+    callback(data, timestamp, metadata);
+}
+#endif
+
 void Client::on_leave(int reason) {
-    lock_guard<mutex> lock(mutex_);
-    if (leave_callback_) {
-        leave_callback_(reason);
+    LeaveFn callback;
+    {
+        lock_guard<mutex> lock(mutex_);
+        callback = leave_callback_;
+    }
+    RTMS_LOG(Debug, "core", log_stream_id_, "leave reason=" << reason);
+    if (callback) {
+        callback(reason);
     }
 }
 
 void Client::on_event_ex(const std::string& compact_str) {
-    if (!compact_str.empty()) {
+    if (compact_str.empty()) return;
+    EventExFn callback;
+    {
         lock_guard<mutex> lock(mutex_);
-        if (event_ex_callback_) {
-            event_ex_callback_(compact_str);
-        }
+        callback = event_ex_callback_;
+    }
+    RTMS_LOG(Trace, "events", log_stream_id_, "on_event_ex " << compact_str
+             << (callback ? "" : " (no handler registered)"));
+    if (callback) {
+        callback(compact_str);
     }
 }
 
 void Client::on_participant_video(std::vector<int> users, bool is_on) {
-    lock_guard<mutex> lock(mutex_);
-    if (participant_video_callback_) {
-        participant_video_callback_(users, is_on);
+    ParticipantVideoFn callback;
+    {
+        lock_guard<mutex> lock(mutex_);
+        callback = participant_video_callback_;
+    }
+    RTMS_LOG(Trace, "video", log_stream_id_, "participant video " << (is_on ? "on" : "off") << " users=" << joinInts(users));
+    if (callback) {
+        callback(users, is_on);
     }
 }
 
 void Client::on_video_subscript_resp(int user_id, int status, std::string error) {
-    lock_guard<mutex> lock(mutex_);
-    if (video_subscribed_callback_) {
-        video_subscribed_callback_(user_id, status, error);
+    VideoSubscribedFn callback;
+    {
+        lock_guard<mutex> lock(mutex_);
+        callback = video_subscribed_callback_;
+    }
+    RTMS_LOG(Debug, "video", log_stream_id_, "video subscription response user_id=" << user_id
+             << " status=" << status << (error.empty() ? "" : " error=" + error));
+    if (callback) {
+        callback(user_id, status, error);
     }
 }
 
-} // namespace rtms
+}  // namespace rtms

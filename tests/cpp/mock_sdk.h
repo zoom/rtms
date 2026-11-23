@@ -18,6 +18,16 @@
 #include <vector>
 #include <cstdint>
 #include <optional>
+#include <utility>
+
+// Same detection as src/rtms.h (CMake normally defines it).
+#ifndef RTMS_SDK_HAS_OPTIONS
+#  if defined(MAX_AI_TARGET_NUM)
+#    define RTMS_SDK_HAS_OPTIONS 1
+#  else
+#    define RTMS_SDK_HAS_OPTIONS 0
+#  endif
+#endif
 
 struct MockSdkState {
     // --- Configurable return values ---
@@ -32,6 +42,9 @@ struct MockSdkState {
     int unsubscribe_result = RTMS_SDK_OK;
     int proxy_result       = RTMS_SDK_OK;
     int subscript_video_result = RTMS_SDK_OK;
+    int set_option_result      = RTMS_SDK_OK;
+    // When non-zero, config() fails whenever the CHAT bit is set.
+    int config_result_with_chat = RTMS_SDK_OK;
 
     // --- Call counters ---
     int init_calls       = 0;
@@ -47,6 +60,10 @@ struct MockSdkState {
     int unsubscribe_calls = 0;
     int proxy_calls      = 0;
     int subscript_video_calls = 0;
+    int set_option_calls = 0;
+
+    // Ordered log of SDK calls, e.g. {"open", "set_option:1=1", "config", "join"}
+    std::vector<std::string> call_log;
 
     // --- Recorded arguments ---
     rtms_sdk_sink* last_sink = nullptr;
@@ -64,8 +81,14 @@ struct MockSdkState {
 
     // config()
     int last_media_types = 0;
-    int last_ale         = 0;           // application layer encryption flag
+    int last_ale         = 0;           // ALE flag (legacy config arg, or set_option on new SDK)
+    int last_feature_ids = -1;
+    bool last_config_params_null = false;
+    std::vector<int> config_media_types_history;
     std::optional<transcript_parameters> last_transcript_params;
+
+    // set_option() — (key, value) pairs in call order
+    std::vector<std::pair<int, int>> options_set;
 
     // set_proxy()
     std::string last_proxy_type;
@@ -95,6 +118,9 @@ void mock_trigger_audio_data(unsigned char* buf, int size, uint64_t ts, rtms_met
 void mock_trigger_video_data(unsigned char* buf, int size, uint64_t ts, rtms_metadata* md);
 void mock_trigger_ds_data(unsigned char* buf, int size, uint64_t ts, rtms_metadata* md);
 void mock_trigger_transcript_data(unsigned char* buf, int size, uint64_t ts, rtms_metadata* md);
+#if RTMS_SDK_HAS_OPTIONS
+void mock_trigger_chat_data(unsigned char* buf, int size, uint64_t ts, rtms_metadata* md);
+#endif
 void mock_trigger_leave(int reason);
 void mock_trigger_event_ex(const std::string& compact_str);
 void mock_trigger_participant_video(std::vector<int> users, bool is_on);

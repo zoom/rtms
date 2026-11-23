@@ -46,8 +46,8 @@ scripts/**/*
 !src/rtms/*.py
 !src/rtms/*.pyi
 
-!tests/**.py
-!tests/**.js
+!tests/**/*.py
+!tests/**/*.js
 
 # MacOS
 .DS_Store
