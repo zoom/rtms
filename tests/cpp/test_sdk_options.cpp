@@ -327,6 +327,33 @@ TEST_CASE("A config() rejection of CHAT does not take down other media", "[clien
     CHECK((g_mock_state.last_media_types & SDK_CHAT) == 0);
 }
 
+TEST_CASE("A rejected CHAT bit is not retried on every later reconfigure", "[client][chat][sdk-options]") {
+    Reset _;
+    g_mock_state.config_result_with_chat = RTMS_SDK_INVALID_ARGS;
+    Client c;
+    c.setOnAudioData([](const vector<uint8_t>&, uint64_t, const Metadata&) {});
+    c.setOnChatData([](const vector<uint8_t>&, uint64_t, const Metadata&) {});
+    joinClient(c);
+    (void)log::drain();
+    const size_t before = g_mock_state.config_media_types_history.size();
+
+    c.setAudioParams(AudioParams());
+    c.enableVideo(true);
+
+    const auto& history = g_mock_state.config_media_types_history;
+    REQUIRE(history.size() > before);
+    for (size_t i = before; i < history.size(); ++i) CHECK((history[i] & SDK_CHAT) == 0);
+    CHECK_FALSE(anyRecordContains(log::drain(), log::Level::Warn, "config with CHAT failed"));
+
+    // An explicit request tries chat again (and falls back again on rejection)
+    const size_t before_retry = history.size();
+    c.enableChat(true);
+    bool retried_chat = false;
+    for (size_t i = before_retry; i < history.size(); ++i) retried_chat |= (history[i] & SDK_CHAT) != 0;
+    CHECK(retried_chat);
+    CHECK((history.back() & SDK_CHAT) == 0);
+}
+
 #else
 
 TEST_CASE("Legacy SDK: setOnChatData returns false and never sets CHAT", "[client][chat][legacy]") {

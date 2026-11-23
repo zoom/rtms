@@ -781,7 +781,10 @@ void Client::applyMediaConfig(bool apply_defaults) {
     // Calling config() before open() (e.g. from setOnVideoData) hangs for VIDEO.
     if (!sdk_ || !sdk_opened_) return;
 
-    const int media_types = enabled_media_types_;
+    int media_types = enabled_media_types_;
+#if RTMS_SDK_HAS_OPTIONS
+    if (chat_rejected_) media_types &= ~MediaType::CHAT;
+#endif
 
     // If a media type is enabled but no params were provided, fill in defaults.
     // Skip when called from setAudioParams/setVideoParams/setDeskshareParams (apply_defaults=false).
@@ -847,8 +850,10 @@ void Client::applyMediaConfig(bool apply_defaults) {
     // the CHAT bit, don't let that take down audio/video/transcript.
     if (result != RTMS_SDK_OK && (media_types & MediaType::CHAT) && (media_types & ~MediaType::CHAT)) {
         RTMS_LOG(Warn, "config", log_stream_id_, "config with CHAT failed rc=" << result << " ("
-                 << sdkResultName(result) << "); retrying without chat so other media keep streaming");
+                 << sdkResultName(result) << "); retrying without chat so other media keep streaming; "
+                    "chat stays disabled for this session");
         result = callConfig(native_ptr, media_types & ~MediaType::CHAT);
+        if (result == RTMS_SDK_OK) chat_rejected_ = true;
     }
 #endif
 
@@ -877,6 +882,7 @@ void Client::enableDeskshare(bool enable) {
 
 void Client::enableChat(bool enable) {
 #if RTMS_SDK_HAS_OPTIONS
+    if (enable) chat_rejected_ = false;   // explicit request: try chat again
     updateMediaConfiguration(MediaType::CHAT, enable);
 #else
     if (enable) {
@@ -1054,6 +1060,7 @@ bool Client::setOnChatData(ChatDataFn callback) {
         chat_data_callback_ = std::move(callback);
     }
 #if RTMS_SDK_HAS_OPTIONS
+    chat_rejected_ = false;   // explicit request: try chat again
     updateMediaConfiguration(MediaType::CHAT);
     return true;
 #else
@@ -1298,6 +1305,8 @@ void Client::join(const string& meeting_uuid, const string& rtms_stream_id,
     RTMS_LOG(Trace, "core", log_stream_id_, "open rc=" << result << " (" << sdkResultName(result) << ")");
     throwIfError(result, "open");
     sdk_opened_ = true;
+    chat_rejected_ = false;   // new session
+    seen_audio_ = seen_video_ = seen_ds_ = seen_transcript_ = seen_chat_ = false;
 
     // Connection options must be applied before sdk_->join().
     applyConnectionOptions();
@@ -1509,11 +1518,6 @@ void traceFirstFrame(std::atomic<bool>& seen, const char* media, const string& s
              << " user_id=" << md.userId() << " user_name_len=" << md.userName().size()
              << " channel_id_len=" << md.channelId().size());
 }
-std::atomic<bool> g_seen_audio{false}, g_seen_video{false}, g_seen_ds{false},
-                  g_seen_transcript{false};
-#if RTMS_SDK_HAS_OPTIONS
-std::atomic<bool> g_seen_chat{false};
-#endif
 }  // namespace
 
 void Client::on_ds_data(unsigned char* data_buf, int size, uint64_t timestamp, struct rtms_metadata* md) {
@@ -1526,7 +1530,7 @@ void Client::on_ds_data(unsigned char* data_buf, int size, uint64_t timestamp, s
     if (!callback) return;
     vector<uint8_t> data(data_buf, data_buf + size);
     Metadata metadata(*md);
-    traceFirstFrame(g_seen_ds, "deskshare", log_stream_id_, size, timestamp, metadata);
+    traceFirstFrame(seen_ds_, "deskshare", log_stream_id_, size, timestamp, metadata);
     callback(data, timestamp, metadata);
 }
 
@@ -1540,7 +1544,7 @@ void Client::on_audio_data(unsigned char* data_buf, int size, uint64_t timestamp
     if (!callback) return;
     vector<uint8_t> data(data_buf, data_buf + size);
     Metadata metadata(*md);
-    traceFirstFrame(g_seen_audio, "audio", log_stream_id_, size, timestamp, metadata);
+    traceFirstFrame(seen_audio_, "audio", log_stream_id_, size, timestamp, metadata);
     callback(data, timestamp, metadata);
 }
 
@@ -1554,7 +1558,7 @@ void Client::on_video_data(unsigned char* data_buf, int size, uint64_t timestamp
     if (!callback) return;
     vector<uint8_t> data(data_buf, data_buf + size);
     Metadata metadata(*md);
-    traceFirstFrame(g_seen_video, "video", log_stream_id_, size, timestamp, metadata);
+    traceFirstFrame(seen_video_, "video", log_stream_id_, size, timestamp, metadata);
     callback(data, timestamp, metadata);
 }
 
@@ -1568,7 +1572,7 @@ void Client::on_transcript_data(unsigned char* data_buf, int size, uint64_t time
     if (!callback) return;
     vector<uint8_t> data(data_buf, data_buf + size);
     Metadata metadata(*md);
-    traceFirstFrame(g_seen_transcript, "transcript", log_stream_id_, size, timestamp, metadata);
+    traceFirstFrame(seen_transcript_, "transcript", log_stream_id_, size, timestamp, metadata);
     callback(data, timestamp, metadata);
 }
 
@@ -1587,7 +1591,7 @@ void Client::on_chat_data(unsigned char* data_buf, int size, uint64_t timestamp,
     // SDK delivers initialized metadata for chat.
     rtms_metadata empty{};
     Metadata metadata(md ? *md : empty);
-    traceFirstFrame(g_seen_chat, "chat", log_stream_id_, size, timestamp, metadata);
+    traceFirstFrame(seen_chat_, "chat", log_stream_id_, size, timestamp, metadata);
     callback(data, timestamp, metadata);
 }
 #endif

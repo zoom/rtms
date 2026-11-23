@@ -3,6 +3,7 @@
 
 #include "rtms_sdk.h"
 #include "rtms_log.h"
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -882,6 +883,14 @@ private:
 
     // Copy of the stream id for log records (avoids taking mutex_ to log).
     string log_stream_id_;
+
+    // TRACE "first frame" markers, per client so every stream logs its own.
+    std::atomic<bool> seen_audio_{false}, seen_video_{false}, seen_ds_{false},
+                      seen_transcript_{false}, seen_chat_{false};
+
+    // Set when the SDK rejected the CHAT bit this session (other media kept
+    // streaming); later reconfigures skip CHAT instead of failing again.
+    bool chat_rejected_ = false;
 
     void applyMediaConfig(bool apply_defaults);
     void throwIfError(int result, const std::string& operation) const;
