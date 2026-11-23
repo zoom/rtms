@@ -9,8 +9,10 @@ import traceback
 import asyncio
 import inspect
 import logging
+import math
 import re
 import socket
+import weakref
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Callable, Dict, Any, Optional, Union, List, Tuple, Mapping
@@ -418,6 +420,12 @@ def _webhook_body_to_bytes(body) -> bytes:
     return json.dumps(body, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
 
 
+def _redact_signature(sig) -> Optional[str]:
+    """Short prefix only: a logged full HMAC would be a valid signature for an
+    attacker-chosen body (debug logs are often shared)."""
+    return (str(sig)[:15] + '…') if sig else None
+
+
 def _secret_fingerprint(secret: str) -> str:
     return hashlib.sha256(secret.encode('utf-8')).hexdigest()[:8]
 
@@ -431,9 +439,11 @@ def _check_webhook_signature(body: bytes, timestamp: Optional[str], signature: O
     if tolerance_seconds and tolerance_seconds > 0:
         try:
             ts = float(timestamp)
+            if not math.isfinite(ts):
+                raise ValueError('non-finite timestamp')
             ts_seconds = ts / 1000.0 if ts > 1e12 else ts   # seconds expected; tolerate ms
             skew = round(time.time() - ts_seconds)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             skew = None
         result['skew_seconds'] = skew
         if skew is None or abs(skew) > tolerance_seconds:
@@ -453,8 +463,9 @@ def _log_signature_failure(check: dict, body: bytes, timestamp, signature, secre
         text = body.decode('utf-8', errors='replace')
         log_warn('webhook', f"Webhook signature verification failed ({check['reason']})", {
             'reason': check['reason'],
-            'received': signature,
-            'computed': check['expected'],
+            'received': _redact_signature(signature),
+            'computed_prefix': _redact_signature(check['expected']),
+            'prefixes_match': bool(signature and check['expected'] and str(signature)[:15] == check['expected'][:15]),
             'timestamp': timestamp,
             'now': int(time.time()),
             'skew_seconds': check['skew_seconds'],
@@ -573,7 +584,7 @@ def _process_webhook(raw_body: bytes, headers: Mapping, secret: Optional[str], v
     """
     try:
         payload = json.loads(raw_body.decode('utf-8'))
-    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+    except (ValueError, RecursionError) as e:   # ValueError covers decode/JSON/int-digit-limit errors
         log_error('webhook', f'Error parsing webhook JSON: {e}')
         return WebhookResult(400, {'error': 'Invalid JSON received'}), None
 
@@ -624,6 +635,20 @@ def _resolve_verify(secret: Optional[str], verify: Optional[bool]) -> bool:
     return effective
 
 
+# Strong references to tasks created for coroutine callbacks by the sync
+# webhook_handler: the event loop only holds tasks weakly.
+_webhook_tasks: set = set()
+
+
+def _on_webhook_task_done(task: 'asyncio.Task') -> None:
+    _webhook_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        log_error('webhook', f'Error in webhook callback: {exc}')
+
+
 def webhook_handler(callback: Callable[[dict], Any], *, secret: Optional[str] = None,
                     verify: Optional[bool] = None,
                     tolerance_seconds: int = _DEFAULT_SIGNATURE_TOLERANCE_S) -> Callable[..., 'WebhookResult']:
@@ -664,9 +689,16 @@ def webhook_handler(callback: Callable[[dict], Any], *, secret: Optional[str] = 
                 ret = callback(payload)
                 if inspect.isawaitable(ret):
                     try:
-                        asyncio.get_running_loop().create_task(ret)
+                        loop = asyncio.get_running_loop()
                     except RuntimeError:
                         asyncio.run(ret)
+                    else:
+                        # Fire-and-forget inside a running loop: the response is
+                        # already 200 and errors are logged by the done callback.
+                        # Prefer webhook_handler_async for async frameworks.
+                        task = loop.create_task(ret)
+                        _webhook_tasks.add(task)
+                        task.add_done_callback(_on_webhook_task_done)
             except Exception as e:
                 log_error('webhook', f'Error in webhook callback: {e}')
                 return WebhookResult(500, {'error': 'Internal Server Error'})
@@ -1797,17 +1829,23 @@ class Client(_ClientBase):
         if self._leave_handler_registered:
             return
         self._leave_handler_registered = True
+        # Weak: PyClient stores this callback in a C++ member the GC cannot
+        # traverse, so capturing self strongly would leak every client.
+        self_ref = weakref.ref(self)
 
         def leave_hook(reason):
+            client = self_ref()
+            if client is None:
+                return
             try:
-                if self._user_leave_callback is not None:
-                    self._user_leave_callback(reason)
+                if client._user_leave_callback is not None:
+                    client._user_leave_callback(reason)
             except Exception as e:
                 log_error('client', f'Error in on_leave callback: {e}')
             finally:
                 # The EventLoop drops clients whose _running is False.
                 log_debug('client', f'Session ended (reason {reason}); stopping polling')
-                self._running = False
+                client._running = False
 
         super().on_leave(leave_hook)
 

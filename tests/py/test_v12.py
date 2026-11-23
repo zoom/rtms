@@ -256,6 +256,62 @@ class TestWebhookSignatures:
             rtms.webhook_validation_response('v0:1789000000:{"event":"x"}', SECRET)
 
 
+class TestWebhookRobustness:
+    @pytest.mark.parametrize('ts', ['inf', '-inf', '1e400', 'nan'])
+    def test_non_finite_timestamps_are_rejected_not_raised(self, ts):
+        v = VECTORS['signatures'][0]
+        assert rtms.verify_webhook_signature(v['body'], ts, v['signature'], SECRET) is False
+        handler = rtms.webhook_handler(lambda p: None, secret=SECRET)
+        assert handler(v['body'], {'x-zm-request-timestamp': ts, 'x-zm-signature': v['signature']}).status == 401
+
+    def test_pathological_json_returns_400(self):
+        handler = rtms.webhook_handler(lambda p: None, verify=False)
+        assert handler('{"event":"x","n":' + '9' * 5000 + '}').status == 400
+        assert handler('[' * 200000).status == 400
+
+    def test_debug_diagnostics_redact_computed_signature(self, monkeypatch):
+        monkeypatch.setenv('ZM_RTMS_DEBUG_SIGNATURES', 'true')
+        records = []
+        rtms.configure_logger({'level': 'trace', 'sink': records.append})
+        v = VECTORS['signatures'][0]
+        rtms.verify_webhook_signature(v['body'], v['timestamp'], 'v0=' + 'c' * 64, SECRET, tolerance_seconds=0)
+        dumped = json.dumps(records, default=str)
+        assert 'computed_prefix' in dumped
+        assert v['signature'][3:] not in dumped
+
+    def test_async_callback_error_in_sync_handler_is_logged(self):
+        import asyncio
+        records = []
+        rtms.configure_logger({'level': 'error', 'sink': records.append})
+
+        async def boom(payload):
+            raise RuntimeError('async boom')
+
+        handler = rtms.webhook_handler(boom, verify=False)
+
+        async def main():
+            result = handler('{"event":"meeting.rtms_started"}')
+            await asyncio.sleep(0.05)
+            return result
+
+        assert asyncio.run(main()).status == 200
+        assert any('async boom' in r['message'] for r in records)
+
+
+class TestClientLifetime:
+    def test_left_client_is_garbage_collected(self):
+        import gc
+        import weakref
+        c = rtms.Client()
+        c.on_transcript_data(lambda *a: None)
+        c._ensure_leave_handler()        # what join() registers
+        c.leave()
+        ref = weakref.ref(c)
+        del c
+        gc.collect()
+        assert ref() is None
+
+
 class TestFrameworkAgnosticHandler:
     def test_valid_forged_and_validation(self):
         events = []
