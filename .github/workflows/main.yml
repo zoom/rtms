@@ -504,8 +504,12 @@ jobs:
 
   # Trigger Python publish workflow if version changed
   # Note: No secrets needed - uses PyPI Trusted Publishing (OIDC)
+  # Merge-to-main runs the publish workflow as a DRY RUN only: npm and PyPI
+  # Trusted Publishing are registered for publish.yml running top-level, and a
+  # workflow_call from here presents main.yml's identity, so a real publish
+  # from this path would be rejected. Release by pushing js-v*/py-v* tags.
   trigger-publish-python:
-    name: Trigger Python Publish
+    name: Publish Dry Run (Python)
     needs: [check-version-change, build-python-wheels-linux, build-python-wheels-macos]
     if: |
       success() &&
@@ -517,13 +521,13 @@ jobs:
     with:
       language: python
       version: ${{ needs.check-version-change.outputs.python_version }}
-      dry_run: false
+      dry_run: true
       use_existing_artifacts: true
 
   # Trigger Node.js publish workflow if version changed
   # Note: No secrets needed - uses npm Trusted Publishing (OIDC)
   trigger-publish-node:
-    name: Trigger Node.js Publish
+    name: Publish Dry Run (Node.js)
     needs: [check-version-change, build-nodejs-linux, build-nodejs-macos]
     if: |
       success() &&
@@ -535,7 +539,7 @@ jobs:
     with:
       language: node
       version: ${{ needs.check-version-change.outputs.node_version }}
-      dry_run: false
+      dry_run: true
       use_existing_artifacts: true
 
   # ============================================================================

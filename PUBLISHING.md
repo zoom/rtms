@@ -191,13 +191,14 @@ There are two main workflows:
 - **workflow_call**: Called from main.yml after version change detected
 - **Manual trigger** via workflow_dispatch
 
-> **Pick one trigger per release.** Merging a version bump to `main` now
-> starts the publish automatically (after all tests pass, behind the
-> `production` approval) and creates the `js-v*` / `py-v*` tags itself — do
-> not also push the tags by hand, or the second run fails at `npm publish` /
-> PyPI upload. (Before v1.2 the workflow_call path never published: inside a
-> reusable workflow `github.event_name` is the caller's event, so detection
-> fell through to "Unknown trigger". 1.1.0 shipped via hand-pushed tags.)
+> **Release by pushing the `js-v*` / `py-v*` tag.** Merging a version bump to
+> `main` runs `publish.yml` as a **dry run** only (version validation, artifact
+> checks, `npm publish --dry-run`, `twine check`). It cannot publish: npm and
+> PyPI Trusted Publishing are registered for `publish.yml` running as a
+> top-level workflow, and a `workflow_call` from `main.yml` presents the
+> caller's identity. (Before v1.2 the workflow_call path never even ran its
+> jobs: inside a reusable workflow `github.event_name` is the caller's event,
+> so detection fell through to "Unknown trigger".)
 >
 > `task publish:js` (used by the publish job) now **fails** if any platform's
 > prebuild is missing from the `v<version>` GitHub release after upload, so
