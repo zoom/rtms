@@ -592,7 +592,10 @@ def _process_webhook(raw_body: bytes, headers: Mapping, secret: Optional[str], v
             _log_signature_failure(check, raw_body, timestamp, signature, secret)
             return WebhookResult(401, {'error': 'Unauthorized'}), None
 
-    if payload.get('event') == 'endpoint.url_validation' and secret:
+    # Answer the URL validation challenge only for verified requests: hashing an
+    # unverified plainToken with the secret is a signing oracle. With verify
+    # disabled the event reaches the callback as in v1.1.
+    if payload.get('event') == 'endpoint.url_validation' and verify and secret:
         try:
             body = webhook_validation_response((payload.get('payload') or {}).get('plainToken'), secret)
             log_info('webhook', 'Answered endpoint.url_validation challenge')
@@ -1718,15 +1721,24 @@ class Client(_ClientBase):
             except RuntimeError:
                 loop = None
             self._loop = loop
+            warned = []
+
             def async_wrapper(*args):
                 _loop = self._loop
                 if _loop and _loop.is_running():
                     asyncio.run_coroutine_threadsafe(callback(*args), _loop)
                 else:
+                    coro = callback(*args)
                     try:
-                        asyncio.run(callback(*args))
-                    except RuntimeError:
-                        pass
+                        asyncio.run(coro)
+                    except RuntimeError as e:
+                        coro.close()   # never awaited: avoid the RuntimeWarning
+                        if not warned:
+                            warned.append(True)
+                            log_warn('client', f'Dropping async callback {getattr(callback, "__name__", callback)!r}: '
+                                     f'no running event loop was captured when it was registered ({e}). '
+                                     'Register coroutine callbacks from code running on your asyncio loop '
+                                     '(e.g. inside an async handler) when using rtms.run_async().')
             return async_wrapper
         executor = self._executor or _run_executor
         if executor is not None:

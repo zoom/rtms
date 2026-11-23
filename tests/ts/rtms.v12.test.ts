@@ -374,6 +374,16 @@ describe('v1.2 features — real built module', () => {
       expect(r.events).toEqual([]);
     });
 
+    test('never answers url_validation for unverified requests (verify: false + secret)', () => {
+      const body = JSON.stringify({ event: 'endpoint.url_validation', payload: { plainToken: VECTORS.url_validation.plainToken } });
+      const r = withServer(`{ secret: ${JSON.stringify(VECTORS.secret)}, verify: false }`, `
+        results.validation = await send('POST', '/zoom', ${JSON.stringify(body)});
+      `);
+      expect(r.results.validation.status).toBe(200);
+      expect(r.results.validation.body).not.toContain('encryptedToken');
+      expect(r.events).toEqual(['endpoint.url_validation']);   // v1.1 behaviour: callback decides
+    });
+
     test('rejects oversized bodies (413) and non-object JSON (400)', () => {
       const r = withServer('{ verify: false, maxBodySize: 64 }', `
         results.big = await send('POST', '/zoom', JSON.stringify({ event: 'x', pad: 'y'.repeat(500) }));

@@ -832,8 +832,10 @@ export function createWebhookHandler(callback: WebhookCallbackUnion, path: strin
         }
       }
 
-      // Answer Zoom's URL validation challenge when we hold the secret
-      if (payload.event === 'endpoint.url_validation' && secret) {
+      // Answer Zoom's URL validation challenge, but only for verified requests:
+      // hashing an unverified plainToken with the secret is a signing oracle.
+      // With verify disabled the event reaches the callback as in v1.1.
+      if (payload.event === 'endpoint.url_validation' && verify && secret) {
         try {
           const response = webhookValidationResponse(payload.payload?.plainToken, secret);
           Logger.info('webhook', 'Answered endpoint.url_validation challenge');

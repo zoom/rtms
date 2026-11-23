@@ -266,6 +266,33 @@ class TestFrameworkAgnosticHandler:
         assert (ok.status, forged.status) == (200, 401)
         assert events == ['meeting.rtms_started']
 
+    def test_no_url_validation_oracle_when_verify_disabled(self):
+        events = []
+        handler = rtms.webhook_handler(lambda p: events.append(p['event']), secret=SECRET, verify=False)
+        body = json.dumps({'event': 'endpoint.url_validation', 'payload': {'plainToken': VECTORS['url_validation']['plainToken']}})
+        result = handler(body)
+        assert result.status == 200 and 'encryptedToken' not in result.body
+        assert events == ['endpoint.url_validation']   # v1.1 behaviour: callback decides
+
+    def test_async_callback_without_loop_warns_once(self):
+        records = []
+        rtms.configure_logger({'level': 'warn', 'sink': records.append})
+        c = rtms.Client()
+
+        async def cb(*args):
+            pass
+
+        wrapped = c._wrap_callback(cb)
+
+        async def call_inside_running_loop():
+            wrapped(b'', 0, 0, None)   # asyncio.run() inside a running loop -> RuntimeError
+            wrapped(b'', 0, 0, None)
+
+        import asyncio
+        asyncio.run(call_inside_running_loop())
+        drops = [r for r in records if 'Dropping async callback' in r['message']]
+        assert len(drops) == 1
+
     def test_bad_payloads(self):
         handler = rtms.webhook_handler(lambda p: None, verify=False)
         assert handler(b'not json').status == 400
