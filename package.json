@@ -1,6 +1,6 @@
 {
   "name": "@zoom/rtms",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Node.js Wrapper for the Zoom RTMS C SDK",
   "main": "./build/Release/index.js",
   "types": "rtms.d.ts",
@@ -10,21 +10,27 @@
   },
   "dependencies": {
     "bindings": "^1.5.0",
-    "node-addon-api": "^8.5.0",
+    "node-addon-api": "^8.7.0",
     "prebuild-install": "^7.1.3",
-    "tar": "^7.5.6"
+    "tar": "^7.5.22"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",
     "cmake-js": "^8.0.0",
-    "ts-jest": "^29.4.6",
-    "typedoc": "^0.28.14",
-    "typedoc-plugin-missing-exports": "^4.1.2",
+    "jest": "^30.3.0",
+    "ts-jest": "^29.4.9",
+    "typedoc": "^0.28.19",
+    "typedoc-plugin-missing-exports": "^4.1.3",
     "typescript": "^5.9.3"
   },
   "overrides": {
     "tar-fs": ">=2.1.4",
-    "form-data": ">=4.0.4"
+    "form-data": ">=4.0.4",
+    "test-exclude": {
+      ".": "^7.0.1",
+      "minimatch": "^11.0.9"
+    },
+    "glob": "^14.0.6"
   },
   "binary": {
     "napi_versions": [
@@ -32,16 +38,27 @@
       10
     ]
   },
+  "rtmsSdk": {
+    "linux": {
+      "release": "linux-1.0.4",
+      "sha256": "483fce8f154adb856d3853b97e4074d4a0b26cd9775a9e906f0aa1f2f4476b8d"
+    },
+    "darwin": {
+      "release": "macos-1.0.4",
+      "sha256": "117d693780d88bc1b8e87f5a4176bda951c8213648cc586a130ed338291b4568"
+    }
+  },
   "files": [
     "CMakeLists.txt",
     "index.ts",
     "lib/darwin-arm64/.gitkeep",
-    "lib/include/.gitkeep/",
+    "lib/include/.gitkeep",
     "lib/linux-x64/.gitkeep",
     "rtms.d.ts",
     "scripts",
-    "src/{node,rtms}.cpp",
+    "src/{node,rtms,rtms_log}.cpp",
     "src/rtms.h",
+    "src/rtms_log.h",
     "tests",
     "tsconfig.json"
   ],
@@ -82,5 +99,9 @@
   "license": "MIT",
   "engines": {
     "node": ">=22.0.0"
+  },
+  "allowScripts": {
+    "fsevents@2.3.3": true,
+    "unrs-resolver@1.11.1": true
   }
 }

@@ -1,14 +1,14 @@
 [build-system]
-requires = ["scikit-build-core", "pybind11"]
+requires = ["scikit-build-core>=0.11", "pybind11>=3.1"]
 build-backend = "scikit_build_core.build"
 
 
 [project]
 name = "rtms"
-version = "1.1.0"
+version = "1.2.0"
 description = "Python bindings for the Zoom RTMS C SDK - Real-Time Media Streaming"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = {text = "MIT"}
 authors = [
     {name = "Zoom Communications, Inc."}
@@ -31,10 +31,11 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: C++",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Communications :: Conferencing",
     "Topic :: Multimedia :: Sound/Audio",
@@ -77,8 +78,9 @@ input = "pyproject.toml"
 
 # cibuildwheel configuration for multi-version Python wheel building
 [tool.cibuildwheel]
-# Build for Python 3.10, 3.11, 3.12, 3.13 on supported platforms
-build = "cp310-* cp311-* cp312-* cp313-*"
+# Build for Python 3.11, 3.12, 3.13, 3.14, 3.15 on supported platforms
+# (GIL builds only: callbacks rely on the GIL, so free-threaded cp31Xt is excluded)
+build = "cp311-* cp312-* cp313-* cp314-* cp315-*"
 
 # Skip 32-bit builds and musllinux (we only support glibc)
 skip = "*-win32 *-manylinux_i686 *-musllinux_*"
