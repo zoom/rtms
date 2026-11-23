@@ -60,7 +60,7 @@ services:
       context: .
       args:
         TARGET: py
-    command: sh -c "task build:py && pip install --find-links=dist/py rtms --quiet && pytest tests/py/test_rtms.py -v"
+    command: sh -c "task build:py && pip install --find-links=dist/py rtms --quiet && pytest tests/py/test_rtms.py tests/py/test_v12.py -v"
 
   # =============================================================================
   # Docs Service - Documentation generation

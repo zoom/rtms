@@ -86,9 +86,30 @@ function getNapiVersions() {
 }
 
 /**
+ * Check whether a prebuild asset exists on the v<version> GitHub release.
+ * prebuild's upload can fail for benign reasons (e.g. the asset already
+ * exists on a re-run), so a failed upload is only fatal if the asset is
+ * genuinely missing: publishing to npm without it would leave users of that
+ * platform with no binary.
+ */
+async function prebuildAssetExists(version, napiVersion, plat, arch) {
+  const pkg = JSON.parse(fs.readFileSync(join(PROJECT_ROOT, 'package.json'), 'utf8'));
+  const repoMatch = /github\.com[/:]([^/]+\/[^/.]+)/.exec(pkg.repository?.url || '');
+  const repo = repoMatch ? repoMatch[1] : 'zoom/rtms';
+  const name = `rtms-v${version}-napi-v${napiVersion}-${plat}-${arch}.tar.gz`;
+  const url = `https://github.com/${repo}/releases/download/v${version}/${name}`;
+  try {
+    const res = await fetch(url, { method: 'HEAD', redirect: 'manual' });
+    return res.status === 200 || res.status === 302;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Upload Node.js prebuilds to GitHub Releases
  */
-function uploadNodeJS(platform = null) {
+async function uploadNodeJS(platform = null) {
   log('Uploading Node.js prebuilds to GitHub Releases...');
 
   // Check for GitHub token
@@ -140,10 +161,24 @@ function uploadNodeJS(platform = null) {
   console.log(); // Empty line
   if (successful === total) {
     success(`All prebuilds uploaded successfully (${successful}/${total})`);
-  } else {
-    const failed = total - successful;
-    warning(`Some uploads may have failed: ${successful}/${total} succeeded`);
+    return;
   }
+
+  warning(`Some uploads reported errors: ${successful}/${total} succeeded; verifying release assets...`);
+  const version = JSON.parse(fs.readFileSync(join(PROJECT_ROOT, 'package.json'), 'utf8')).version;
+  const missing = [];
+  for (const r of results.filter((x) => !x.success)) {
+    if (await prebuildAssetExists(version, r.napiVersion, r.platform, r.arch)) {
+      log(`Asset already present for ${r.platform}-${r.arch} N-API v${r.napiVersion}`);
+    } else {
+      missing.push(`${r.platform}-${r.arch} N-API v${r.napiVersion}`);
+    }
+  }
+  if (missing.length) {
+    error(`Prebuilds missing from release v${version}: ${missing.join(', ')}. ` +
+          'Refusing to continue: npm users on these platforms would get no binary.');
+  }
+  success('All prebuild assets are present on the release');
 }
 
 /**
@@ -268,7 +303,7 @@ ${colors.bold}Via Task:${colors.reset}
 /**
  * Main function
  */
-function main() {
+async function main() {
   const options = parseArgs();
 
   // Show help if no options specified
@@ -281,7 +316,7 @@ function main() {
 
   // Upload Node.js prebuilds
   if (options.node) {
-    uploadNodeJS(options.platform);
+    await uploadNodeJS(options.platform);
   }
 
   // Upload Python wheels
@@ -298,4 +333,4 @@ function main() {
 }
 
 // Run publish
-main();
+main().catch((err) => error(err?.message || String(err)));

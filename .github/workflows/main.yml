@@ -24,10 +24,9 @@ on:
         type: boolean
         default: true
 
+# Least privilege by default; jobs that publish or deploy elevate explicitly.
 permissions:
-  contents: write  # Needed for creating tags when publish workflow is called
-  pages: write
-  id-token: write  # Needed for Trusted Publishing (OIDC) - npm and PyPI
+  contents: read
 
 jobs:
   # ============================================================================
@@ -45,17 +44,17 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
-    - name: Setup Python 3.12
-      uses: actions/setup-python@v5
+    - name: Setup Python 3.15
+      uses: actions/setup-python@v7
       with:
-        python-version: '3.12'
+        python-version: '3.15'
 
     - name: Setup Node.js (for Task setup)
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
-        node-version: '24.x'
+        node-version: '26.x'
 
     - name: Install Task
       run: sh -c "$(curl --location https://taskfile.dev/install.sh)" -- -d -b ~/.local/bin && echo "$HOME/.local/bin" >> $GITHUB_PATH
@@ -67,11 +66,11 @@ jobs:
 
     - name: Build wheels with cibuildwheel
       run: |
-        pip install cibuildwheel
+        pip install cibuildwheel==4.3.5
         cibuildwheel --platform linux --output-dir dist/py
 
     - name: Upload wheel artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: wheels-linux
         path: dist/py/*.whl
@@ -88,20 +87,20 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
-    - name: Setup Python 3.12
-      uses: actions/setup-python@v5
+    - name: Setup Python 3.15
+      uses: actions/setup-python@v7
       with:
-        python-version: '3.12'
+        python-version: '3.15'
 
     - name: Install Task
       run: brew install go-task
 
     - name: Setup Node.js (for Task setup)
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
-        node-version: '24.x'
+        node-version: '26.x'
 
     - name: Setup SDK
       env:
@@ -110,11 +109,11 @@ jobs:
 
     - name: Build wheels with cibuildwheel
       run: |
-        pip install cibuildwheel
+        pip install cibuildwheel==4.3.5
         cibuildwheel --platform macos --output-dir dist/py
 
     - name: Upload wheel artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: wheels-darwin
         path: dist/py/*.whl
@@ -131,12 +130,12 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
-    - name: Setup Node.js 24.x
-      uses: actions/setup-node@v4
+    - name: Setup Node.js 26.x
+      uses: actions/setup-node@v7
       with:
-        node-version: '24.x'
+        node-version: '26.x'
 
     - name: Install Task
       run: sh -c "$(curl --location https://taskfile.dev/install.sh)" -- -d -b ~/.local/bin && echo "$HOME/.local/bin" >> $GITHUB_PATH
@@ -150,7 +149,7 @@ jobs:
       run: node scripts/prebuild.js --platform=linux
 
     - name: Upload prebuild artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: prebuilds-linux
         path: prebuilds/@zoom/*.tar.gz
@@ -167,12 +166,12 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
-    - name: Setup Node.js 24.x
-      uses: actions/setup-node@v4
+    - name: Setup Node.js 26.x
+      uses: actions/setup-node@v7
       with:
-        node-version: '24.x'
+        node-version: '26.x'
 
     - name: Install Task
       run: brew install go-task
@@ -186,7 +185,7 @@ jobs:
       run: node scripts/prebuild.js --platform=darwin
 
     - name: Upload prebuild artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: prebuilds-darwin
         path: prebuilds/@zoom/*.tar.gz
@@ -203,12 +202,12 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Setup Node.js (for check-deps.js SDK download)
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
-        node-version: '24.x'
+        node-version: '26.x'
 
     - name: Install CMake
       run: sudo apt-get install -y cmake
@@ -220,7 +219,7 @@ jobs:
 
     - name: Build and run C++ tests
       run: |
-        cmake -B build/tests -DRTMS_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
+        cmake -B build/tests -DRTMS_BUILD_TESTS=ON -DRTMS_TESTS_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug
         cmake --build build/tests --target rtms_tests -j$(nproc)
         cd build/tests && ctest --output-on-failure
 
@@ -230,12 +229,12 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Setup Node.js (for check-deps.js SDK download)
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
-        node-version: '24.x'
+        node-version: '26.x'
 
     - name: Download SDK headers
       env:
@@ -255,20 +254,22 @@ jobs:
     needs: [build-nodejs-linux]
     strategy:
       matrix:
-        node-version: ['22.x', '24.x']  # Test current LTS and latest LTS
+        # 22.0.0 exercises the N-API v9 prebuild (22.0-22.13 report napi 9); the rest load napi 10.
+        # 22 + 24 are Maintenance LTS, 26 is Active LTS (since 2026-10-28).
+        node-version: ['22.0.0', '22.x', '24.x', '26.x']
       fail-fast: false  # Continue testing other versions if one fails
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Setup Node.js ${{ matrix.node-version }}
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
         node-version: ${{ matrix.node-version }}
 
     - name: Download prebuilds
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: prebuilds-linux
         path: prebuilds/
@@ -285,25 +286,29 @@ jobs:
       run: npx tsc
 
     - name: Run Node.js tests
-      run: npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts
+      run: npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts tests/ts/rtms.v12.test.ts
 
   # Test Node.js SDK on macOS using pre-built prebuilds
   test-nodejs-macos:
-    name: Test Node.js SDK on macOS (Node 24.x)
+    name: Test Node.js SDK on macOS (Node ${{ matrix.node-version }})
     runs-on: macos-latest
     needs: [build-nodejs-macos]
+    strategy:
+      matrix:
+        node-version: ['22.x', '26.x']  # Minimum LTS line and Active LTS
+      fail-fast: false
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
-    - name: Setup Node.js 24.x
-      uses: actions/setup-node@v4
+    - name: Setup Node.js ${{ matrix.node-version }}
+      uses: actions/setup-node@v7
       with:
-        node-version: '24.x'
+        node-version: ${{ matrix.node-version }}
 
     - name: Download prebuilds
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: prebuilds-darwin
         path: prebuilds/
@@ -320,7 +325,7 @@ jobs:
       run: npx tsc
 
     - name: Run Node.js tests
-      run: npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts
+      run: npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts tests/ts/rtms.v12.test.ts
 
   # Integration test: npm pack → install → load (validates end-user install flow)
   test-nodejs-integration-macos:
@@ -330,15 +335,15 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
-    - name: Setup Node.js 24.x
-      uses: actions/setup-node@v4
+    - name: Setup Node.js 26.x
+      uses: actions/setup-node@v7
       with:
-        node-version: '24.x'
+        node-version: '26.x'
 
     - name: Download prebuilds
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: prebuilds-darwin
         path: prebuilds/
@@ -356,27 +361,27 @@ jobs:
     needs: [build-python-wheels-linux]
     strategy:
       matrix:
-        python-version: ['3.10', '3.11', '3.12', '3.13']
+        python-version: ['3.11', '3.12', '3.13', '3.14', '3.15']
       fail-fast: false  # Continue testing other versions if one fails
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
 
     - name: Download wheels
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: wheels-linux
         path: dist/py/
 
     - name: Install wheel for this Python version
       run: |
-        # Convert Python version to wheel format (3.10 -> cp310)
+        # Convert Python version to wheel format (3.11 -> cp311)
         PY_TAG="cp$(echo '${{ matrix.python-version }}' | tr -d '.')"
         WHEEL=$(ls dist/py/*${PY_TAG}*manylinux*.whl 2>/dev/null | head -1)
         if [ -z "$WHEEL" ]; then
@@ -391,7 +396,7 @@ jobs:
       run: pip install pytest python-dotenv
 
     - name: Run Python tests
-      run: pytest tests/py/test_rtms.py -v
+      run: pytest tests/py/test_rtms.py tests/py/test_v12.py -v
 
   # Test Python SDK on macOS using pre-built wheels
   test-python-macos:
@@ -400,27 +405,27 @@ jobs:
     needs: [build-python-wheels-macos]
     strategy:
       matrix:
-        python-version: ['3.10', '3.13']  # Test minimum and latest
+        python-version: ['3.11', '3.15']  # Test minimum and latest
       fail-fast: false
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
 
     - name: Download wheels
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: wheels-darwin
         path: dist/py/
 
     - name: Install wheel for this Python version
       run: |
-        # Convert Python version to wheel format (3.10 -> cp310)
+        # Convert Python version to wheel format (3.11 -> cp311)
         PY_TAG="cp$(echo '${{ matrix.python-version }}' | tr -d '.')"
         WHEEL=$(ls dist/py/*${PY_TAG}*macosx*.whl 2>/dev/null | head -1)
         if [ -z "$WHEEL" ]; then
@@ -435,7 +440,7 @@ jobs:
       run: pip install pytest python-dotenv
 
     - name: Run Python tests
-      run: pytest tests/py/test_rtms.py -v
+      run: pytest tests/py/test_rtms.py tests/py/test_v12.py -v
 
   # ============================================================================
   # VERSION CHECK & PUBLISH TRIGGERS
@@ -458,14 +463,14 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         fetch-depth: 0  # Need full history for tag checking
 
     - name: Setup Node.js
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
-        node-version: '24.x'
+        node-version: '26.x'
 
     - name: Check version changes
       id: check
@@ -505,6 +510,9 @@ jobs:
     if: |
       success() &&
       needs.check-version-change.outputs.python_changed == 'true'
+    permissions:
+      contents: write  # publish.yml creates the py-v* tag and GitHub release
+      id-token: write  # PyPI Trusted Publishing (OIDC)
     uses: ./.github/workflows/publish.yml
     with:
       language: python
@@ -520,6 +528,9 @@ jobs:
     if: |
       success() &&
       needs.check-version-change.outputs.node_changed == 'true'
+    permissions:
+      contents: write  # publish.yml creates the js-v* tag, uploads prebuilds, creates release
+      id-token: write  # npm Trusted Publishing (OIDC) + provenance
     uses: ./.github/workflows/publish.yml
     with:
       language: node
@@ -546,16 +557,16 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Setup Docker Compose
-      uses: docker/setup-compose-action@v1.1.0
+      uses: docker/setup-compose-action@v2.4.0
 
     - name: Generate all documentation via Docker
       run: docker compose run --rm docs
 
     - name: Upload documentation artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: documentation-site
         path: ./docs
@@ -576,25 +587,29 @@ jobs:
          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
       )
 
+    permissions:
+      pages: write
+      id-token: write  # Required by actions/deploy-pages
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
     - name: Download documentation site artifact
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: documentation-site
         path: ./docs
 
     - name: Setup GitHub Pages
-      uses: actions/configure-pages@v5
+      uses: actions/configure-pages@v6
 
     - name: Upload site to GitHub Pages
-      uses: actions/upload-pages-artifact@v3
+      uses: actions/upload-pages-artifact@v5
       with:
         path: './docs'
+        include-hidden-files: true  # v4+ drops dotfiles by default; keep v3 behavior
 
     - name: Deploy to GitHub Pages
       id: deployment
-      uses: actions/deploy-pages@v4
+      uses: actions/deploy-pages@v5

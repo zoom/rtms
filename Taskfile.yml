@@ -4,8 +4,8 @@ version: '3'
 vars:
   BUILD_TYPE: '{{.BUILD_TYPE | default "Release"}}'
   RTMS_DEBUG: '{{.RTMS_DEBUG | default "OFF"}}'
-  NODE_VERSION: "22"
-  PYTHON_VERSION: "3.13"
+  NODE_VERSION: "26"     # Active LTS (build/recommended); minimum supported is 22
+  PYTHON_VERSION: "3.15"  # current (build/recommended); minimum supported is 3.11
   CMAKE_VERSION: "3.25"
 
 # Environment variables for all tasks
@@ -44,6 +44,7 @@ tasks:
     sources:
       - src/**/*.cpp
       - src/**/*.h
+      - lib/*/include/**/*.h
       - lib/include/**/*.h
       - CMakeLists.txt
       - package.json
@@ -81,6 +82,7 @@ tasks:
       - src/**/*.cpp
       - src/**/*.h
       - src/**/*.py
+      - lib/*/include/**/*.h
       - lib/include/**/*.h
       - CMakeLists.txt
       - pyproject.toml
@@ -121,21 +123,21 @@ tasks:
     desc: "Build Python wheels for all versions using cibuildwheel (auto-detect platform)"
     deps: [doctor]
     cmds:
-      - pip install cibuildwheel
+      - pip install -U "cibuildwheel==4.3.5"
       - cibuildwheel --platform auto --output-dir dist/py
 
   build:py:cibuildwheel:linux:
     desc: "Build Python wheels for Linux (all versions via cibuildwheel's Docker)"
     deps: [doctor]
     cmds:
-      - pip install cibuildwheel
+      - pip install -U "cibuildwheel==4.3.5"
       - cibuildwheel --platform linux --output-dir dist/py
 
   build:py:cibuildwheel:darwin:
     desc: "Build Python wheels for macOS (all versions)"
     deps: [doctor]
     cmds:
-      - pip install cibuildwheel
+      - pip install -U "cibuildwheel==4.3.5"
       - cibuildwheel --platform macos --output-dir dist/py
 
   # =============================================================================
@@ -216,7 +218,7 @@ tasks:
     desc: "Run Node.js tests (local)"
     deps: [build:js]
     cmds:
-      - npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts
+      - npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts tests/ts/rtms.v12.test.ts
 
   test:js:integration:
     desc: "Run npm pack → install → load integration test"
@@ -234,7 +236,7 @@ tasks:
     deps: [build:py]
     cmds:
       - .venv/bin/pip install --force-reinstall --find-links=dist/py rtms --quiet
-      - .venv/bin/pytest tests/py/test_rtms.py -v
+      - .venv/bin/pytest tests/py/test_rtms.py tests/py/test_v12.py -v
 
   test:py:linux:
     desc: "Run Python tests in Linux Docker"
@@ -242,11 +244,21 @@ tasks:
       - docker compose run --rm test-py
 
   test:cpp:
-    desc: "Build and run C++ unit tests (no SDK binary required)"
+    desc: "Build and run C++ unit tests (no SDK binary required). SANITIZE=ON enables ASan/UBSan"
     cmds:
-      - cmake -B build/tests -DRTMS_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
+      - cmake -B build/tests -DRTMS_BUILD_TESTS=ON -DRTMS_TESTS_SANITIZE={{.SANITIZE | default "OFF"}} -DCMAKE_BUILD_TYPE=Debug
       - cmake --build build/tests --target rtms_tests -j$(nproc 2>/dev/null || sysctl -n hw.logicalcpu)
       - cd build/tests && ctest --output-on-failure
+
+  test:cpp:linux:
+    desc: "Build and run C++ unit tests in Linux Docker against the linux-x64 SDK headers (ASan/UBSan)"
+    cmds:
+      # Single-quoted so $(nproc) is expanded inside the container, not on the host.
+      - >-
+        docker compose run --rm build sh -c
+        'cmake -B /tmp/rtms-cpp-tests -DRTMS_BUILD_TESTS=ON -DRTMS_TESTS_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug
+        && cmake --build /tmp/rtms-cpp-tests --target rtms_tests -j$(nproc)
+        && cd /tmp/rtms-cpp-tests && ctest --output-on-failure'
 
   test:local:
     desc: "Run all tests locally"
@@ -288,6 +300,29 @@ tasks:
           python3 -m pip install --force-reinstall dist/py/*manylinux*.whl
         fi
       - python3 test.py
+
+  test:live:js:
+    desc: "Live metadata sanity check against a real meeting (Node.js, local SDK). Exits 1 on garbage metadata"
+    deps: [build:js]
+    cmds:
+      - node --env-file=.env tests/live/metadata-sanity.js
+
+  test:live:js:linux:
+    desc: "Live metadata sanity check against a real meeting (Node.js, Linux Docker / 2026-11 SDK)"
+    cmds:
+      - docker compose run --rm -it --service-ports test-js sh -c "task build:js && node --env-file=.env tests/live/metadata-sanity.js"
+
+  test:live:py:
+    desc: "Live metadata sanity check against a real meeting (Python, local SDK). Exits 1 on garbage metadata"
+    deps: [build:py]
+    cmds:
+      - .venv/bin/pip install --force-reinstall --find-links=dist/py rtms --quiet
+      - .venv/bin/python tests/live/metadata_sanity.py
+
+  test:live:py:linux:
+    desc: "Live metadata sanity check against a real meeting (Python, Linux Docker / 2026-11 SDK)"
+    cmds:
+      - docker compose run --rm -it --service-ports test-py sh -c "task build:py && task repair:py && pip install --force-reinstall dist/py/*manylinux*.whl && python3 tests/live/metadata_sanity.py"
 
   manual:js:linux:
     desc: "Run interactive Node.js manual test in Linux Docker"
@@ -443,7 +478,7 @@ tasks:
   dev:watch:
     desc: "Watch for changes and rebuild (requires watchexec)"
     cmds:
-      - watchexec -w src -w lib/include -e cpp,h -- task build:js
+      - watchexec -w src -w lib -e cpp,h -- task build:js
 
   dev:shell:
     desc: "Open interactive shell in Docker build environment"
