@@ -27,6 +27,37 @@ See [examples/](examples/) for complete guides and code samples.
 
 > We are actively working to expand both language and platform support in future releases.
 
+### RTMS SDK Version per Platform
+
+| Platform | Zoom RTMS SDK | Notes |
+|----------|---------------|-------|
+| linux-x64 | 2026-11 | All 1.2 features |
+| darwin-arm64 | macos-1.0.4 | No SRT, protobuf, meeting chat, or ZCC `channelId` |
+
+On macOS, `setTransportProtocol(SRT)` and `setMessageFormat(PROTOBUF)` throw `"... is not supported by the RTMS SDK on this platform (darwin-arm64)"`. The chat callback never fires, and `metadata.channelId` is `""`. Application-layer encryption works on both platforms. Check support at runtime:
+
+```javascript
+if (rtms.SdkFeatures.SRT) client.setTransportProtocol(rtms.TransportProtocol.SRT);
+```
+
+```python
+if rtms.SDK_FEATURES['SRT']:
+    client.set_transport_protocol(rtms.TransportProtocol.SRT)
+```
+
+`SdkFeatures` / `SDK_FEATURES` holds `SET_OPTION`, `SRT`, `PROTOBUF`, `CHAT`, and `CHANNEL_ID` as `0`/`1`. `rtms.SDK_PLATFORM` is `"linux-x64"` or `"darwin-arm64"`.
+
+## What's New in 1.2
+
+All 1.2 features are opt-in, so existing 1.1 code keeps working. See the [CHANGELOG](CHANGELOG.md#120---unreleased) for the full list.
+
+- **Connection options** (Linux, RTMS SDK 2026-11): SRT transport (`setTransportProtocol` / `set_transport_protocol`), protobuf messages (`setMessageFormat` / `set_message_format`, experimental), and application-layer encryption (`setApplicationLayerEncryption` / `set_application_layer_encryption`, both platforms). Call them before `join()`.
+- **Meeting chat** (Linux, RTMS SDK 2026-11): `onChatData` / `on_chat_data` and `enableChat` / `enable_chat`.
+- **ZCC speaker attribution** (Linux, RTMS SDK 2026-11): `metadata.channelId`, plus the new `ZccVoiceEventType` and `EventCode` constants. See [Zoom Contact Center](examples/zcc.md).
+- **Webhook signature verification**: Set `ZM_RTMS_WEBHOOK_SECRET` and the built-in handlers verify `x-zm-signature`, reject forged requests with 401, and answer Zoom's URL validation challenge. Helpers: `verifyWebhookSignature` / `verify_webhook_signature`, and the Python framework adapter `rtms.webhook_handler`.
+- **Logging**: Native C++ core logs now appear at your `ZM_RTMS_LOG_LEVEL`. You can also add a custom sink (`configureLogger({ sink })`), use Python's stdlib `logging` backend (`ZM_RTMS_LOG_BACKEND=logging`), or set `ZM_RTMS_SDK_LOG_FILES=true` for the SDK's `./logs` files.
+- **Default changes**: The Node.js poll interval is now 10 ms (was ~1 ms). Built-in webhook servers answer GET/HEAD health checks with `200`.
+
 ## Overview
 
 The RTMS SDK allows developers to:
@@ -35,13 +66,14 @@ The RTMS SDK allows developers to:
 - Process real-time media streams (audio, video, transcripts)
 - Receive events about session and participant updates
 - Build applications that interact with Zoom meetings in real-time
-- Handle webhook events with full control over validation and responses
+- Handle webhook events with built-in signature verification, or with full control over validation and responses
+- Receive meeting chat and choose SRT transport or protobuf messages (Linux, RTMS SDK 2026-11), or application-layer encryption (both platforms)
 
 ## Installation
 
 ### Node.js
 
-**⚠️ Requirements: Node.js >= 22.0.0 (Node.js 24 LTS recommended)**
+**⚠️ Requirements: Node.js >= 22.0.0 (Node.js 26 LTS recommended; 22, 24, and 26 are supported)**
 
 The RTMS SDK uses N-API versions 9 and 10, which require Node.js 22.0.0 or higher.
 
@@ -57,8 +89,8 @@ npm install @zoom/rtms
 **If you're using an older version of Node.js:**
 ```bash
 # Using nvm (recommended)
-nvm install 24       # Install Node.js 24 LTS (recommended)
-nvm use 24
+nvm install 26       # Install Node.js 26 LTS (recommended)
+nvm use 26
 
 # Or install Node.js 22 LTS (minimum supported)
 nvm install 22
@@ -70,9 +102,9 @@ npm install @zoom/rtms
 
 ### Python
 
-**⚠️ Requirements: Python >= 3.10 (Python 3.10, 3.11, 3.12, or 3.13)**
+**⚠️ Requirements: Python >= 3.11 (Python 3.11, 3.12, 3.13, 3.14, or 3.15)**
 
-The RTMS SDK requires Python 3.10 or higher.
+The RTMS SDK requires Python 3.11 or higher. Python 3.10 reached end-of-life in October 2026; `pip` on 3.10 will keep resolving to `rtms` 1.1.x.
 
 ```bash
 # Check your Python version
@@ -85,19 +117,19 @@ pip install rtms
 **If you're using an older version of Python:**
 ```bash
 # Using pyenv (recommended)
-pyenv install 3.12
-pyenv local 3.12
+pyenv install 3.15
+pyenv local 3.15
 
 # Or using your system's package manager
-# Ubuntu/Debian: sudo apt install python3.12
-# macOS: brew install python@3.12
+# Ubuntu/Debian: sudo apt install python3.15
+# macOS: brew install python@3.15
 ```
 
 ## Usage
 
 Regardless of the language that you use the RTMS SDK follows the same basic steps: 
 
- - Receive and validate the webhook event
+ - Receive the webhook event and verify its signature
  - Create an RTMS SDK Client 
  - Assign data callbacks to that client
  - Join the meeting with the event payload
@@ -111,15 +143,21 @@ All SDK languages read from the environment or a `.env` file:
 ZM_RTMS_CLIENT=your_client_id
 ZM_RTMS_SECRET=your_client_secret
 
+# Recommended - Webhook Secret Token (Marketplace > your app > Features > Access > Secret Token)
+# Enables built-in webhook signature verification. This is NOT ZM_RTMS_SECRET.
+ZM_RTMS_WEBHOOK_SECRET=your_webhook_secret_token
+
 # Optional - Webhook server configuration
 ZM_RTMS_PORT=8080
 ZM_RTMS_PATH=/webhook
 
 # Optional - Logging configuration
-ZM_RTMS_LOG_LEVEL=debug          # error, warn, info, debug, trace
+ZM_RTMS_LOG_LEVEL=debug          # off, error, warn, info (default), debug, trace
 ZM_RTMS_LOG_FORMAT=progressive    # progressive or json
 ZM_RTMS_LOG_ENABLED=true          # true or false
 ```
+
+When `ZM_RTMS_WEBHOOK_SECRET` is set, the built-in webhook server verifies every request's `x-zm-signature` before calling your handler. Forged or stale requests get a 401, and Zoom's `endpoint.url_validation` challenge is answered for you. Without it, requests aren't verified and a warning is logged. Verification will be enforced by default in 2.0.
 
 ### Node.js
 
@@ -131,20 +169,37 @@ import rtms from "@zoom/rtms";
 // CommonJS
 // const rtms = require('@zoom/rtms').default;
 
-rtms.onWebhookEvent(({event, payload}) => {
+if (!process.env.ZM_RTMS_WEBHOOK_SECRET) {
+    throw new Error("Set ZM_RTMS_WEBHOOK_SECRET to your app's Secret Token");
+}
+
+const clients = new Map();
+
+// With ZM_RTMS_WEBHOOK_SECRET set, this callback only runs for requests
+// whose x-zm-signature has been verified.
+rtms.onWebhookEvent(({ event, payload }) => {
+    const streamId = payload?.rtms_stream_id;
+
+    if (event === "meeting.rtms_stopped") {
+        clients.get(streamId)?.leave();
+        clients.delete(streamId);
+        return;
+    }
+
     if (event !== "meeting.rtms_started") return;
 
     const client = new rtms.Client();
-    
-    client.onAudioData((data, timestamp, metadata) => {
-        console.log(`Received audio: ${data.length} bytes from ${metadata.userName}`);
+    clients.set(streamId, client);
+
+    client.onTranscriptData((data, size, timestamp, metadata) => {
+        console.log(`[transcript] ts=${timestamp} user="${metadata.userName}": ${data.toString("utf8")}`);
     });
 
     client.join(payload);
 });
 ```
 
-> **Production note:** The example above does not validate the incoming webhook signature. Zoom cryptographically signs every webhook — production apps must verify signatures before processing. See [Webhook Validation](examples/node.md#webhook-validation)
+> **Production note:** Always set `ZM_RTMS_WEBHOOK_SECRET` so forged webhooks are rejected before `join()` runs. For Express/Fastify, custom validation, and the `verifyWebhookSignature` helper, see [Webhook Validation](examples/node.md#webhook-validation).
 
 ### Python 
 
@@ -172,14 +227,21 @@ pip install rtms
 
 
 ```python
+import os
+
 import rtms
 from dotenv import load_dotenv
 
 load_dotenv()
 
+if not os.getenv('ZM_RTMS_WEBHOOK_SECRET'):
+    raise SystemExit("Set ZM_RTMS_WEBHOOK_SECRET to your app's Secret Token")
+
 clients = {}
 
 
+# With ZM_RTMS_WEBHOOK_SECRET set, this handler only runs for requests
+# whose x-zm-signature has been verified.
 @rtms.on_webhook_event
 def handle_webhook(webhook):
     event = webhook.get('event')
@@ -208,7 +270,7 @@ def handle_webhook(webhook):
 rtms.run()
 ```
 
-> **Production note:** The example above does not validate the incoming webhook signature. Zoom cryptographically signs every webhook — production apps must verify signatures before processing. See [Webhook Validation](examples/python.md#webhook-validation) 
+> **Production note:** Always set `ZM_RTMS_WEBHOOK_SECRET` so forged webhooks are rejected before `join()` runs. For FastAPI/Flask/aiohttp (`rtms.webhook_handler`), custom validation, and the `verify_webhook_signature` helper, see [Webhook Validation](examples/python.md#webhook-validation).
 
 ## Troubleshooting
 
@@ -228,11 +290,11 @@ If you encounter issues some of these steps may help.
 
 **Prevention:**
 - Always use Node.js 22.0.0 or higher
-- Use recommended version with `.nvmrc`: `nvm use` (Node.js 24 LTS)
+- Use recommended version with `.nvmrc`: `nvm use` (Node.js 26 LTS)
 - Check version before installing: `node --version`
 
 ### 2. Platform Support
-Verify you're using a supported platform (darwin-arm64 or linux-x64)
+Verify you're using a supported platform (darwin-arm64 or linux-x64). If a feature throws `"... is not supported by the RTMS SDK on this platform"`, it needs the Linux RTMS SDK 2026-11. Check `rtms.SdkFeatures` (Node.js) or `rtms.SDK_FEATURES` (Python) and see [RTMS SDK Version per Platform](#rtms-sdk-version-per-platform).
 
 ### 3. SDK Files
 Ensure RTMS C++ SDK files are correctly placed in the appropriate lib directory
@@ -264,6 +326,12 @@ def on_active_speaker(timestamp, user_id, user_name):
 ```
 
 This callback notifies your application whenever the active speaker changes in the meeting. You can also use the lower-level `onEventEx` function with the active speaker event type directly. See [#80](https://github.com/zoom/rtms/issues/80) for more details.
+
+### 8. Webhooks Rejected with 401
+With `ZM_RTMS_WEBHOOK_SECRET` set, each failed verification logs a one-line WARN with the reason: `missing-headers`, `stale-timestamp` (more than 300 s of clock skew), or `mismatch`. A mismatch usually means the wrong secret, so use the app's **Secret Token**, not the OAuth client secret. It can also mean a body that was re-serialized before verification. Set `ZM_RTMS_DEBUG_SIGNATURES=true` temporarily to log received and computed signatures, skew, and body excerpts. The secret is never logged, but payloads can contain PII, so turn it off afterwards.
+
+### 9. `failed to open file ... errno = 2` on Linux
+The Zoom SDK writes rotating log files to `./logs`, relative to the working directory, and prints this error when the directory doesn't exist. Set `ZM_RTMS_SDK_LOG_FILES=true` to have the RTMS wrapper create `./logs` at initialize. The files can total several hundred MB, so in containers mount a volume or an `emptyDir` there.
 
 ## Building from Source
 
@@ -307,7 +375,7 @@ Docker Compose creates **distributable packages** for linux-x64 (prebuilds for N
 
 #### Prerequisites
 - Node.js (>= 22.0.0, LTS recommended)
-- Python 3.10+ with pip (for Python build)
+- Python 3.11+ with pip (for Python build)
 - CMake 3.25+
 - C/C++ build tools
 - Task (go-task) - https://taskfile.dev/installation/
@@ -317,7 +385,7 @@ Docker Compose creates **distributable packages** for linux-x64 (prebuilds for N
 ```bash
 # Install system dependencies
 ## macOS
-brew install cmake go-task python@3.13 node@24
+brew install cmake go-task python@3.15 node@26
 
 ## Linux
 sudo apt update
