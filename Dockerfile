@@ -26,6 +26,7 @@ RUN apt update && apt install -y \
     libxmlsec1-dev \
     libffi-dev \
     liblzma-dev \
+    file \
     libzstd-dev \
     && rm -rf /var/lib/apt/lists/*
 

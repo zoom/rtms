@@ -60,6 +60,25 @@ set(RTMS_SEARCH_PATHS
 )
 
 # ===== Locate library and headers =====
+# 1.1.x cached these find results, and an existing cache entry turns a NO_CACHE
+# find_* into a no-op, which would pin a stale SDK (e.g. legacy lib/include
+# headers next to a new library). Drop the 1.1 defaults; explicit overrides go
+# through -DRTMS_SDK_INCLUDE_DIR / -DRTMS_SDK_LIBRARY (a custom cached
+# RTMS_HEADER_DIR from 1.1 is honoured as RTMS_SDK_INCLUDE_DIR).
+if(DEFINED CACHE{RTMS_HEADER_DIR})
+  get_filename_component(_rtms_cached_hdr "$CACHE{RTMS_HEADER_DIR}" ABSOLUTE)
+  get_filename_component(_rtms_legacy_hdr "${RTMS_INCLUDE_DIR}" ABSOLUTE)
+  if(NOT RTMS_SDK_INCLUDE_DIR AND NOT _rtms_cached_hdr STREQUAL _rtms_legacy_hdr
+     AND NOT _rtms_cached_hdr MATCHES "RTMS_HEADER_DIR-NOTFOUND")
+    set(RTMS_SDK_INCLUDE_DIR "$CACHE{RTMS_HEADER_DIR}")
+    message(STATUS "Using cached RTMS_HEADER_DIR=$CACHE{RTMS_HEADER_DIR} as RTMS_SDK_INCLUDE_DIR")
+  endif()
+  unset(RTMS_HEADER_DIR CACHE)
+endif()
+if(DEFINED CACHE{RTMS_LIBRARY})
+  unset(RTMS_LIBRARY CACHE)
+endif()
+
 # RTMS_SDK_INCLUDE_DIR may be passed explicitly (-DRTMS_SDK_INCLUDE_DIR=...).
 # Otherwise search without caching: a cached header path survives SDK swaps and
 # would silently pair new headers with an old library (or vice versa).
@@ -172,7 +191,8 @@ if(RTMS_LIBRARY AND NOT RTMS_BUILD_TESTS)
           "RTMS SDK headers and library are from different SDK releases.\n"
           "  headers: ${RTMS_HEADER_DIR} (options API: ${RTMS_SDK_HAS_OPTIONS})\n"
           "  library: ${RTMS_LIBRARY} (options API: ${RTMS_LIB_HAS_OPTIONS})\n"
-          "Re-fetch a matching SDK: node scripts/check-deps.js --force")
+          "Re-fetch a matching SDK (node scripts/check-deps.js --force), remove legacy lib/include headers "
+          "if present, and delete build/ to clear cached SDK paths.")
       endif()
       message(STATUS "RTMS SDK headers and library match (options API: ${RTMS_SDK_HAS_OPTIONS})")
     else()

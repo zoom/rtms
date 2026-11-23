@@ -39,6 +39,13 @@ tasks:
 
   build:js:
     desc: "Build Node.js bindings (local platform)"
+    # Fingerprints live in .task/ inside the repo, which Docker shares with the
+    # host: key them by platform and verify the binary's format, otherwise a
+    # macOS build counts as "up to date" inside the Linux container (and vice versa).
+    label: 'build:js-{{OS}}-{{ARCH}}'
+    status:
+      - test -f build/{{.BUILD_TYPE}}/rtms.node
+      - file build/{{.BUILD_TYPE}}/rtms.node | grep -q '{{if eq OS "darwin"}}Mach-O{{else}}ELF{{end}}'
     cmds:
       - npx cmake-js compile --CDCMAKE_BUILD_TYPE={{.BUILD_TYPE}} --CDRTMS_DEBUG={{.RTMS_DEBUG}}
     sources:
@@ -71,6 +78,7 @@ tasks:
 
   build:py:
     desc: "Build Python wheel (local platform)"
+    label: 'build:py-{{OS}}-{{ARCH}}'   # per-platform fingerprints (see build:js)
     cmds:
       - mkdir -p dist/py
       # Remove any existing wheels for the current platform to avoid conflicts
