@@ -1,0 +1,28 @@
+{
+  "_comment": "Golden vectors for Zoom webhook signature verification (x-zm-signature = 'v0=' + HMAC-SHA256(secret, 'v0:' + timestamp + ':' + rawBody)). Shared by tests/ts and tests/py. Use toleranceSeconds=0 (timestamp is fixed).",
+  "secret": "test-webhook-secret-123",
+  "signatures": [
+    {
+      "name": "simple",
+      "body": "{\"event\":\"meeting.rtms_started\",\"payload\":{\"meeting_uuid\":\"abc==\",\"rtms_stream_id\":\"0123456789abcdef\",\"server_urls\":\"wss://rtms.zoom.us\"},\"event_ts\":1789000000123}",
+      "timestamp": "1789000000",
+      "signature": "v0=a1192395b95381eafae4040d6fa985dec7010e4c941e408bdc6b26401c748cc6"
+    },
+    {
+      "name": "unicode",
+      "body": "{\"event\":\"meeting.rtms_started\",\"payload\":{\"operator\":\"Zoë Ñúñez 東京\"}}",
+      "timestamp": "1789000000",
+      "signature": "v0=af76bcca0b6fda40408be280e67fe97600ecd3f8d3a7fe906c0572ea7c224ce9"
+    },
+    {
+      "name": "float",
+      "body": "{\"event\":\"endpoint.url_validation\",\"payload\":{\"plainToken\":\"qgg8vlvZRS6UYooatFL8Aw\",\"x\":1.0}}",
+      "timestamp": "1789000000",
+      "signature": "v0=81d4f63099e86be44651a7a7f4723aecbbc26842c83f83d710b07d32cffad8fe"
+    }
+  ],
+  "url_validation": {
+    "plainToken": "qgg8vlvZRS6UYooatFL8Aw",
+    "encryptedToken": "22663978418f0ea99c073e20989928c8a3997dbfc98eb2aa172c85478a4d6c88"
+  }
+}

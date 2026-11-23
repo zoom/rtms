@@ -15,6 +15,8 @@
  * @category Common
  */
 export enum LogLevel {
+  /** No logging at all (also silences the native core) */
+  OFF = -1,
   /** Error messages only */
   ERROR = 0,
   /** Error and warning messages */
@@ -45,12 +47,42 @@ export enum LogFormat {
  * @category Common
  */
 export interface LoggerConfig {
-  /** The minimum log level to display */
+  /** The minimum log level to display (also applied to the native core) */
   level: LogLevel;
   /** The format for log output */
   format: LogFormat;
   /** Whether logging is enabled */
   enabled: boolean;
+  /**
+   * Optional custom sink. When set, records are passed to this function
+   * instead of the console (route them to pino, winston, OpenTelemetry, ...).
+   * Set to `null` to restore console output.
+   */
+  sink?: ((record: LogRecord) => void) | null;
+}
+
+/**
+ * A structured log record delivered to {@link LoggerConfig.sink}
+ *
+ * @category Common
+ */
+export interface LogRecord {
+  /** ISO-8601 UTC timestamp */
+  timestamp: string;
+  /** Numeric level */
+  level: LogLevel;
+  /** Lower-case level name */
+  levelName: 'error' | 'warn' | 'info' | 'debug' | 'trace';
+  /** Component that produced the record (e.g. 'client', 'webhook', 'events', 'core') */
+  component: string;
+  /** Log message */
+  message: string;
+  /** Optional structured details */
+  details?: any;
+  /** RTMS stream id, for records produced by the native core */
+  streamId?: string;
+  /** 'js' for wrapper records, 'native' for records from the C++ core */
+  source: 'js' | 'native';
 }
 
 /**
@@ -134,6 +166,23 @@ export const EVENT_USER_END: number;
 export const EVENT_USER_HOLD: number;
 /** Event constant for user unhold (phone calls) */
 export const EVENT_USER_UNHOLD: number;
+/** Event type: participant camera turned on (subscribe via onParticipantVideo) */
+export const EVENT_PARTICIPANT_VIDEO_ON: number;
+/** Event type: participant camera turned off (subscribe via onParticipantVideo) */
+export const EVENT_PARTICIPANT_VIDEO_OFF: number;
+/** Event type: private chat group created (meeting chat, 2026-11 SDK) */
+export const EVENT_CHAT_GROUP_CREATE: number;
+/** Event type: private chat group(s) deleted */
+export const EVENT_CHAT_GROUP_DELETE: number;
+/** Event type: member(s) added to a private chat group */
+export const EVENT_CHAT_GROUP_MEMBERS_ADD: number;
+/** Event type: member(s) removed from a private chat group */
+export const EVENT_CHAT_GROUP_MEMBERS_DELETE: number;
+/** Event type: in-meeting status of a private chat group member changed */
+export const EVENT_CHAT_GROUP_MEMBER_STATUS_UPDATE: number;
+
+/** Platform the native module was built for, e.g. "linux-x64" or "darwin-arm64" */
+export const SDK_PLATFORM: string;
 
 /**
  * SDK status codes
@@ -197,6 +246,11 @@ export interface AiTargetLanguage {
   voiceId: string;
   /** AI engine name (e.g. "zoom_ai") */
   engine: string;
+  /**
+   * Participant user ids this target language applies to (2026-11 SDK;
+   * empty on platforms whose SDK does not provide it). Unsigned 32-bit values.
+   */
+  userIds?: number[];
 }
 
 /**
@@ -213,6 +267,8 @@ export interface AiInterpreter {
   channelNum: number;
   /** Sample rate of the interpreter stream in Hz */
   sampleRate: number;
+  /** Voice-clone consent flag reported by the SDK (2026-11 SDK; 0 otherwise) */
+  voiceCloneConsent?: number;
   /** Active target language entries (up to 100) */
   targets: AiTargetLanguage[];
 }
@@ -227,9 +283,15 @@ export interface Metadata {
   userName: string;
   /** The user ID of the Zoom participant */
   userId: number;
-  /** Stream start timestamp in milliseconds */
+  /**
+   * Zoom Contact Center channel identifier (2026-11 SDK). ZCC audio and
+   * transcript carry no user id or name: use `channelId` to attribute speech.
+   * Empty string when not provided or not supported on this platform.
+   */
+  channelId?: string;
+  /** Start timestamp in milliseconds (for transcripts: start of the utterance) */
   startTs: number;
-  /** Stream end timestamp in milliseconds */
+  /** End timestamp in milliseconds (for transcripts: end of the utterance) */
   endTs: number;
   /** AI interpreter metadata (populated when Zoom's AI interpreter is active) */
   aiInterpreter: AiInterpreter;
@@ -415,6 +477,16 @@ export const TranscriptLanguage: {
  *
  * @category Common Interfaces
  */
+/**
+ * Options for the {@link Client} constructor
+ *
+ * @category Client Instance
+ */
+export interface ClientOptions {
+  /** Milliseconds between native poll() calls once joined (default 10; 0 = every tick) */
+  pollInterval?: number;
+}
+
 export interface JoinParams {
   /** The UUID of the Zoom meeting (for Meeting SDK events) */
   meeting_uuid?: string;
@@ -438,7 +510,10 @@ export interface JoinParams {
   ca?: string;
   /** The timeout for the join operation in milliseconds */
   timeout?: number;
-  /** The interval between poll operations in milliseconds */
+  /**
+   * The interval between poll operations in milliseconds (default 10, or the
+   * value passed to the Client constructor). 0 polls on every event-loop tick.
+   */
   pollInterval?: number;
   /** Whether to verify TLS certificates (1 = verify, 0 = don't verify, defaults to 1) */
   is_verify_cert?: number;
@@ -629,6 +704,25 @@ export type VideoDataCallback = (buffer: Buffer, size: number, timestamp: number
 export type TranscriptDataCallback = (buffer: Buffer, size: number, timestamp: number, metadata: Metadata) => void;
 
 /**
+ * Callback for meeting chat messages (2026-11 SDK)
+ *
+ * @param buffer Chat payload as delivered by the SDK
+ * @param size Size of the payload in bytes
+ * @param timestamp Timestamp from the payload
+ * @param metadata Sender metadata as provided by the SDK (may be empty for chat)
+ *
+ * @category Callbacks
+ */
+export type ChatDataCallback = (buffer: Buffer, size: number, timestamp: number, metadata: Metadata) => void;
+
+/**
+ * Alias of {@link DeskshareCallback}
+ *
+ * @category Callbacks
+ */
+export type DeskshareDataCallback = DeskshareCallback;
+
+/**
  * Callback function for leave events
  * 
  * @param reason The reason code for the leave event
@@ -695,8 +789,10 @@ export class Client {
    * 
    * Each Client instance represents a connection to a single Zoom meeting.
    * You can create multiple Client instances to connect to different meetings.
+   *
+   * @param options Optional settings, e.g. `{ pollInterval: 10 }`
    */
-  constructor();
+  constructor(options?: ClientOptions);
   
   /**
    * Initializes the RTMS SDK with the specified CA certificate path
@@ -713,11 +809,72 @@ export class Client {
    * Uninitializes the RTMS SDK and releases resources
    * 
    * This static method should be called when you're done using the SDK.
-   * It releases all system resources allocated by the SDK.
+   * It releases all system resources allocated by the SDK. A later join()
+   * initializes the SDK again.
    * 
    * @returns true if uninitialization succeeds
    */
   static uninitialize(): boolean;
+
+  /**
+   * Stop background polling without releasing the client.
+   *
+   * Polling also stops automatically on leave(), release(), and when the SDK
+   * reports that the session ended.
+   */
+  stopPolling(): void;
+
+  /**
+   * Enable or disable deskshare streaming
+   */
+  enableDeskshare(enable: boolean): boolean;
+
+  /**
+   * Enable or disable meeting chat data (2026-11 SDK).
+   * @returns false when chat is not supported by this platform's SDK
+   */
+  enableChat(enable: boolean): boolean;
+
+  /**
+   * Select the media transport. Must be called before join().
+   *
+   * @param protocol `TransportProtocol.WEBSOCKET` (default) or `TransportProtocol.SRT`
+   * @throws Error "not supported by the RTMS SDK on this platform" for SRT when
+   *   `SdkFeatures.SRT` is 0, or if combined with setProxy()
+   */
+  setTransportProtocol(protocol: number): boolean;
+
+  /**
+   * Select the SDK <-> server message format. Must be called before join().
+   *
+   * @param format `MessageFormat.JSON` (default) or `MessageFormat.PROTOBUF`
+   * @throws Error "not supported by the RTMS SDK on this platform" for PROTOBUF
+   *   when `SdkFeatures.PROTOBUF` is 0
+   */
+  setMessageFormat(format: number): boolean;
+
+  /**
+   * Enable or disable application-layer encryption of media payloads (off by
+   * default; transparent to the application). Must be called before join().
+   */
+  setApplicationLayerEncryption(enable: boolean): boolean;
+
+  /**
+   * Register a callback for meeting chat messages (2026-11 SDK)
+   *
+   * @returns false (and logs a warning) when chat is not supported by this
+   *   platform's SDK; the callback is stored but never fires
+   */
+  onChatData(callback: ChatDataCallback): boolean;
+
+  /** Event types the SDK accepted (diagnostics) */
+  getSubscribedEvents(): number[];
+
+  /** Event types queued until join is confirmed (diagnostics) */
+  getPendingEvents(): number[];
+
+  /** Event types the SDK rejected when queued subscriptions were flushed (diagnostics) */
+  getFailedSubscriptions(): number[];
   
   /**
    * Joins a Zoom RTMS session with parameters object
@@ -1067,7 +1224,7 @@ export class Client {
    * 
    * @example
    * ```typescript
-   * client.onDsData((buffer, size, timestamp, metadata) => {
+   * client.onDeskshareData((buffer, size, timestamp, metadata) => {
    *   console.log(`Received ${size} bytes of deskshare data from ${metadata.userName}`);
    *   
    *   // Process the data
@@ -1260,8 +1417,79 @@ export class Client {
  */
 export function createWebhookHandler(
   callback: WebhookCallback | RawWebhookCallback,
-  path: string
+  path: string,
+  options?: WebhookHandlerOptions
 ): (req: import('http').IncomingMessage, res: import('http').ServerResponse) => void;
+
+/**
+ * Options for {@link createWebhookHandler} and {@link onWebhookEvent}
+ *
+ * @category Common Functions
+ */
+export interface WebhookHandlerOptions {
+  /**
+   * Webhook Secret Token of your Zoom app (defaults to `ZM_RTMS_WEBHOOK_SECRET`).
+   * This is NOT the OAuth client secret (`ZM_RTMS_SECRET`).
+   */
+  secret?: string;
+  /** Verify `x-zm-signature` (401 on failure). Defaults to true when a secret is available. */
+  verify?: boolean;
+  /** Maximum request body in bytes (default 1 MiB; larger bodies get 413) */
+  maxBodySize?: number;
+  /** Replay window for `x-zm-request-timestamp` in seconds (default 300; 0 disables) */
+  toleranceSeconds?: number;
+}
+
+/**
+ * Options for {@link verifyWebhookSignature}
+ *
+ * @category Common Functions
+ */
+export interface VerifyWebhookSignatureOptions {
+  /** Max allowed |now - timestamp| in seconds (default 300; 0 disables) */
+  toleranceSeconds?: number;
+}
+
+/**
+ * Verify a Zoom webhook request signature (`x-zm-signature`)
+ *
+ * Pass the raw request body whenever possible; a parsed object is
+ * re-serialized with `JSON.stringify`.
+ *
+ * @param body Raw request body (string/Buffer) or the parsed payload
+ * @param timestamp `x-zm-request-timestamp` header
+ * @param signature `x-zm-signature` header
+ * @param secret Webhook Secret Token (defaults to `ZM_RTMS_WEBHOOK_SECRET`)
+ * @returns true when the signature is valid and the timestamp is fresh
+ * @throws Error if no secret is available
+ *
+ * @category Common Functions
+ */
+export function verifyWebhookSignature(
+  body: string | Buffer | Record<string, any>,
+  timestamp: string | undefined,
+  signature: string | undefined,
+  secret?: string,
+  options?: VerifyWebhookSignatureOptions
+): boolean;
+
+/**
+ * Build the response for Zoom's `endpoint.url_validation` challenge.
+ * Only use for requests whose signature has been verified.
+ *
+ * @returns `{ plainToken, encryptedToken }` to send back with status 200
+ * @throws Error if the secret is missing or the token is malformed
+ *
+ * @category Common Functions
+ */
+export function webhookValidationResponse(plainToken: string, secret?: string): { plainToken: string; encryptedToken: string };
+
+/**
+ * Uninitialize the RTMS SDK (mirrors Python `rtms.uninitialize()`)
+ *
+ * @category Common Functions
+ */
+export function uninitialize(): boolean;
 
 /**
  * Sets up a webhook server to receive events from Zoom
@@ -1298,7 +1526,7 @@ export function createWebhookHandler(
  *
  * @category Common Functions
  */
-export function onWebhookEvent(callback: WebhookCallback | RawWebhookCallback): void;
+export function onWebhookEvent(callback: WebhookCallback | RawWebhookCallback, options?: WebhookHandlerOptions): void;
 
 /**
  * Configure the RTMS logger
@@ -1465,12 +1693,151 @@ export interface EventType {
   SHARING_START: number;
   SHARING_STOP: number;
   MEDIA_CONNECTION_INTERRUPTED: number;
+  PARTICIPANT_VIDEO_ON: number;
+  PARTICIPANT_VIDEO_OFF: number;
+  /** @deprecated ZCC event (overlaps PARTICIPANT_VIDEO_ON); use ZccVoiceEventType or EventCode */
+  CONSUMER_ANSWERED: number;
+  /** @deprecated ZCC event (overlaps PARTICIPANT_VIDEO_OFF); use ZccVoiceEventType or EventCode */
+  CONSUMER_END: number;
+  /** @deprecated ZCC event; use ZccVoiceEventType or EventCode */
+  USER_ANSWERED: number;
+  /** @deprecated ZCC event; use ZccVoiceEventType or EventCode */
+  USER_END: number;
+  /** @deprecated ZCC event; use ZccVoiceEventType or EventCode */
+  USER_HOLD: number;
+  /** @deprecated ZCC event; use ZccVoiceEventType or EventCode */
+  USER_UNHOLD: number;
+  CHAT_GROUP_CREATE: number;
+  CHAT_GROUP_DELETE: number;
+  CHAT_GROUP_MEMBERS_ADD: number;
+  CHAT_GROUP_MEMBERS_DELETE: number;
+  CHAT_GROUP_MEMBER_STATUS_UPDATE: number;
+}
+
+/**
+ * Zoom Contact Center voice event types (legacy V1 numbering; unique only within ZCC)
+ *
+ * @category Constants
+ */
+export interface ZccVoiceEventType {
+  UNDEFINED: number;
   CONSUMER_ANSWERED: number;
   CONSUMER_END: number;
   USER_ANSWERED: number;
   USER_END: number;
   USER_HOLD: number;
   USER_UNHOLD: number;
+  MONITOR_STARTED: number;
+  MONITOR_TRANSITIONED: number;
+  MONITOR_ENDED: number;
+  TAKEOVER_STARTED: number;
+  TRANSFER_INITIATED: number;
+  TRANSFER_CANCELED: number;
+  TRANSFER_ACCEPTED: number;
+  TRANSFER_COMPLETED: number;
+  TRANSFER_REJECTED: number;
+  TRANSFER_TIMEOUT: number;
+  CONFERENCE_CANCELED: number;
+  CONFERENCE_PARTICIPANT_CANCELED: number;
+  CONFERENCE_PARTICIPANT_INVITED: number;
+  CONFERENCE_PARTICIPANT_REJECTED: number;
+  CONFERENCE_PARTICIPANT_TIMEOUT: number;
+  CONFERENCE_PARTICIPANT_LEFT: number;
+  FLOW_ENTER: number;
+  FLOW_EXIT: number;
+  DTMF_STARTED: number;
+  DTMF_ENDED: number;
+  QUEUE_WAITING: number;
+}
+
+/**
+ * Globally unique RTMS event codes (server RtmsEventCode, 2026-11 SDK). Ranges: common 0-999, meeting 1000-1999, ZCC 2000-2999, Zoom Phone 3000-3999
+ *
+ * @category Constants
+ */
+export interface EventCode {
+  UNDEFINED: number;
+  FIRST_PACKET_TIMESTAMP: number;
+  MEDIA_CONNECTION_INTERRUPTED: number;
+  VIDEO_SUBSCRIPTION_TERMINATED_BY_USER_LEAVE: number;
+  MEDIA_DATA_USER_INFO: number;
+  MEETING_ACTIVE_SPEAKER_CHANGE: number;
+  MEETING_PARTICIPANT_JOIN: number;
+  MEETING_PARTICIPANT_LEAVE: number;
+  MEETING_SHARING_START: number;
+  MEETING_SHARING_STOP: number;
+  MEETING_PARTICIPANT_VIDEO_ON: number;
+  MEETING_PARTICIPANT_VIDEO_OFF: number;
+  MEETING_CHAT_GROUP_CREATE: number;
+  MEETING_CHAT_GROUP_DELETE: number;
+  MEETING_CHAT_GROUP_MEMBERS_ADD: number;
+  MEETING_CHAT_GROUP_MEMBERS_DELETE: number;
+  MEETING_CHAT_GROUP_MEMBER_STATUS_UPDATE: number;
+  ZCC_VOICE_CONSUMER_ANSWERED: number;
+  ZCC_VOICE_CONSUMER_END: number;
+  ZCC_VOICE_USER_ANSWERED: number;
+  ZCC_VOICE_USER_END: number;
+  ZCC_VOICE_USER_HOLD: number;
+  ZCC_VOICE_USER_UNHOLD: number;
+  ZCC_VOICE_MONITOR_STARTED: number;
+  ZCC_VOICE_MONITOR_TRANSITIONED: number;
+  ZCC_VOICE_MONITOR_ENDED: number;
+  ZCC_VOICE_TAKEOVER_STARTED: number;
+  ZCC_VOICE_TRANSFER_INITIATED: number;
+  ZCC_VOICE_TRANSFER_CANCELED: number;
+  ZCC_VOICE_TRANSFER_ACCEPTED: number;
+  ZCC_VOICE_TRANSFER_COMPLETED: number;
+  ZCC_VOICE_TRANSFER_REJECTED: number;
+  ZCC_VOICE_TRANSFER_TIMEOUT: number;
+  ZCC_VOICE_CONFERENCE_CANCELED: number;
+  ZCC_VOICE_CONFERENCE_PARTICIPANT_CANCELED: number;
+  ZCC_VOICE_CONFERENCE_PARTICIPANT_INVITED: number;
+  ZCC_VOICE_CONFERENCE_PARTICIPANT_REJECTED: number;
+  ZCC_VOICE_CONFERENCE_PARTICIPANT_TIMEOUT: number;
+  ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT: number;
+  ZCC_VOICE_FLOW_ENTER: number;
+  ZCC_VOICE_FLOW_EXIT: number;
+  ZCC_VOICE_DTMF_STARTED: number;
+  ZCC_VOICE_DTMF_ENDED: number;
+  ZCC_VOICE_QUEUE_WAITING: number;
+  ZP_CALL_INFO_UPDATED: number;
+  ZP_CALL_HOLD: number;
+  ZP_CALL_RESUME: number;
+  ZP_CALL_TRANSFER_COMPLETED: number;
+}
+
+/**
+ * Media transport (2026-11 SDK). See {@link Client.setTransportProtocol}
+ *
+ * @category Constants
+ */
+export interface TransportProtocol {
+  WEBSOCKET: number;
+  SRT: number;
+}
+
+/**
+ * SDK <-> server message format (2026-11 SDK). See {@link Client.setMessageFormat}
+ *
+ * @category Constants
+ */
+export interface MessageFormat {
+  JSON: number;
+  PROTOBUF: number;
+}
+
+/**
+ * Capabilities of the RTMS SDK this module was built against (1 = supported).
+ * Linux builds use the 2026-11 SDK; other platforms may not support every feature.
+ *
+ * @category Constants
+ */
+export interface SdkFeatures {
+  SET_OPTION: number;
+  SRT: number;
+  PROTOBUF: number;
+  CHAT: number;
+  CHANNEL_ID: number;
 }
 
 export interface MessageType {
@@ -1531,8 +1898,12 @@ declare const rtms: {
 
   // Utility functions
   generateSignature: typeof generateSignature;
+  verifyWebhookSignature: typeof verifyWebhookSignature;
+  webhookValidationResponse: typeof webhookValidationResponse;
+  uninitialize: typeof uninitialize;
   isInitialized: typeof isInitialized;
   configureLogger: typeof configureLogger;
+  SDK_PLATFORM: string;
 
   // Enums
   LogLevel: typeof LogLevel;
@@ -1568,6 +1939,13 @@ declare const rtms: {
   EVENT_USER_END: number;
   EVENT_USER_HOLD: number;
   EVENT_USER_UNHOLD: number;
+  EVENT_PARTICIPANT_VIDEO_ON: number;
+  EVENT_PARTICIPANT_VIDEO_OFF: number;
+  EVENT_CHAT_GROUP_CREATE: number;
+  EVENT_CHAT_GROUP_DELETE: number;
+  EVENT_CHAT_GROUP_MEMBERS_ADD: number;
+  EVENT_CHAT_GROUP_MEMBERS_DELETE: number;
+  EVENT_CHAT_GROUP_MEMBER_STATUS_UPDATE: number;
 
   RTMS_SDK_FAILURE: number;
   RTMS_SDK_OK: number;
@@ -1593,8 +1971,14 @@ declare const rtms: {
   SessionState: SessionState;
   StreamState: StreamState;
   EventType: EventType;
+  ZccVoiceEventType: ZccVoiceEventType;
+  EventCode: EventCode;
+  TransportProtocol: TransportProtocol;
+  MessageFormat: MessageFormat;
+  SdkFeatures: SdkFeatures;
   MessageType: MessageType;
   StopReason: StopReason;
+  TranscriptLanguage: typeof TranscriptLanguage;
 };
 
 export default rtms;
