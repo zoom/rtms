@@ -47,8 +47,11 @@ export enum LogFormat {
  * @category Common
  */
 export interface LoggerConfig {
-  /** The minimum log level to display (also applied to the native core) */
-  level: LogLevel;
+  /**
+   * The minimum log level to display (also applied to the native core).
+   * Level names ('off' | 'error' | 'warn' | 'info' | 'debug' | 'trace') are accepted too.
+   */
+  level: LogLevel | 'off' | 'error' | 'warn' | 'info' | 'debug' | 'trace';
   /** The format for log output */
   format: LogFormat;
   /** Whether logging is enabled */

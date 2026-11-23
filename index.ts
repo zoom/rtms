@@ -70,8 +70,11 @@ export interface LogRecord {
  * Configuration options for the logger
  */
 export interface LoggerConfig {
-  /** The minimum log level to display */
-  level: LogLevel;
+  /**
+   * The minimum log level to display (also applied to the native core).
+   * Level names ('off' | 'error' | 'warn' | 'info' | 'debug' | 'trace') are accepted too.
+   */
+  level: LogLevel | 'off' | 'error' | 'warn' | 'info' | 'debug' | 'trace';
   /** The format for log output */
   format: LogFormat;
   /** Whether logging is enabled */
@@ -110,8 +113,11 @@ export interface LoggerConfig {
  * return codes, join/leave lifecycle), whose records are forwarded here.
  */
 namespace Logger {
+  /** Resolved configuration: the level is always numeric */
+  type ResolvedConfig = Omit<LoggerConfig, 'level'> & { level: LogLevel };
+
   // Default configuration
-  let config: LoggerConfig = {
+  let config: ResolvedConfig = {
     level: LogLevel.INFO,
     format: LogFormat.PROGRESSIVE,
     enabled: true,
@@ -119,6 +125,25 @@ namespace Logger {
   };
 
   const LEVEL_NAMES = ['ERROR', 'WARN', 'INFO', 'DEBUG', 'TRACE'];
+
+  const LEVEL_BY_NAME: Record<string, LogLevel> = {
+    off: LogLevel.OFF, none: LogLevel.OFF, error: LogLevel.ERROR, warn: LogLevel.WARN,
+    warning: LogLevel.WARN, info: LogLevel.INFO, debug: LogLevel.DEBUG, trace: LogLevel.TRACE,
+  };
+
+  /**
+   * Accept LogLevel values and level names ('debug', ...), like Python's
+   * configure_logger. A non-numeric level used to silently drop every record.
+   */
+  export function parseLevel(value: unknown): LogLevel {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return Math.max(LogLevel.OFF, Math.min(LogLevel.TRACE, Math.trunc(value))) as LogLevel;
+    }
+    if (typeof value === 'string') {
+      return LEVEL_BY_NAME[value.toLowerCase()] ?? LogLevel.INFO;
+    }
+    return LogLevel.INFO;
+  }
 
   /** Effective level for the native core (-1 = off) */
   export function effectiveLevel(): number {
@@ -151,14 +176,7 @@ namespace Logger {
     const envEnabled = process.env.ZM_RTMS_LOG_ENABLED;
     
     if (envLevel) {
-      switch (envLevel.toLowerCase()) {
-        case 'off': config.level = LogLevel.OFF; break;
-        case 'error': config.level = LogLevel.ERROR; break;
-        case 'warn': config.level = LogLevel.WARN; break;
-        case 'info': config.level = LogLevel.INFO; break;
-        case 'debug': config.level = LogLevel.DEBUG; break;
-        case 'trace': config.level = LogLevel.TRACE; break;
-      }
+      config.level = parseLevel(envLevel);
     }
     
     if (envFormat) {
@@ -180,7 +198,9 @@ namespace Logger {
    * @param options Configuration options to apply
    */
   export function configure(options: Partial<LoggerConfig>): void {
-    config = { ...config, ...options };
+    const { level, ...rest } = options;
+    config = { ...config, ...rest };
+    if (level !== undefined) config.level = parseLevel(level);
     syncNativeLevel();
   }
 
@@ -574,6 +594,16 @@ function webhookBodyToString(body: string | Buffer | object): string {
   return JSON.stringify(body);
 }
 
+/**
+ * Keep only a short prefix of an HMAC for logs: enough to compare by eye, but
+ * a logged full signature would be a valid signature for an attacker-chosen
+ * body (debug logs are often shared).
+ * @private
+ */
+function redactSignature(sig?: string): string | undefined {
+  return sig ? `${sig.slice(0, 3 + 12)}…` : sig;
+}
+
 /** @private */
 function secretFingerprint(secret: string): string {
   return createHash('sha256').update(secret).digest('hex').slice(0, 8);
@@ -616,8 +646,9 @@ function logSignatureFailure(check: SignatureCheck, bodyText: string, timestamp:
   if ((process.env['ZM_RTMS_DEBUG_SIGNATURES'] || '').toLowerCase() === 'true') {
     Logger.warn('webhook', `Webhook signature verification failed (${check.reason})`, {
       reason: check.reason,
-      received: signature,
-      computed: check.expected,
+      received: redactSignature(signature),
+      computedPrefix: redactSignature(check.expected),
+      prefixesMatch: !!signature && !!check.expected && signature.slice(0, 15) === check.expected.slice(0, 15),
       timestamp,
       now: Math.floor(Date.now() / 1000),
       skewSeconds: check.skewSeconds,
@@ -900,18 +931,36 @@ export function createWebhookHandler(callback: WebhookCallbackUnion, path: strin
     // Read the body ourselves as Buffers (multi-byte UTF-8 characters can be
     // split across chunks) with a size cap.
     const chunks: Buffer[] = [];
+    const DRAIN_CAP = 64 * 1024;   // same as the Python server's _discard_body
     let received = 0;
+    let drained = 0;
     let aborted = false;
+    // Reply 413 but keep reading (and discarding) a bounded amount: closing
+    // with unread request bytes makes the kernel send a reset and the client
+    // never sees the status code.
+    const reject413 = () => {
+      aborted = true;
+      chunks.length = 0;
+      Logger.warn('webhook', `Rejected webhook body larger than ${maxBodySize} bytes`);
+      res.writeHead(413, { ...headers, Connection: 'close' });
+      res.end(JSON.stringify({ error: 'Payload Too Large' }));
+      const timer = setTimeout(() => req.destroy(), 1000);
+      timer.unref();
+      req.once('end', () => clearTimeout(timer));
+      req.once('close', () => clearTimeout(timer));
+    };
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > maxBodySize) reject413();
     req.on('data', (chunk: Buffer | string) => {
-      if (aborted) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (aborted) {
+        drained += buf.length;
+        if (drained > DRAIN_CAP) req.destroy();
+        return;
+      }
       received += buf.length;
       if (received > maxBodySize) {
-        aborted = true;
-        Logger.warn('webhook', `Rejected webhook body larger than ${maxBodySize} bytes`);
-        res.writeHead(413, { ...headers, Connection: 'close' });
-        res.end(JSON.stringify({ error: 'Payload Too Large' }));
-        req.destroy();
+        reject413();
         return;
       }
       chunks.push(buf);
@@ -1367,14 +1416,19 @@ class Client extends nativeRtms.Client {
   private ensureLeaveHandler(): void {
     if (this.leaveHandlerRegistered) return;
     this.leaveHandlerRegistered = true;
+    // Weak: the native layer holds this callback strongly, and a strong
+    // capture of `this` would keep a finished client alive.
+    const ref = new WeakRef(this);
     super.onLeave((reason: number) => {
+      const self = ref.deref();
+      if (!self) return;
       try {
-        if (this.userLeaveCallback) this.userLeaveCallback(reason);
+        if (self.userLeaveCallback) self.userLeaveCallback(reason);
       } catch (err) {
         Logger.error('client', `Error in onLeave callback: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
         Logger.debug('client', `Session ended (reason ${reason}); stopping polling`);
-        this.stopPolling();
+        self.stopPolling();
       }
     });
   }

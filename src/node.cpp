@@ -115,6 +115,11 @@ private:
     Napi::Value getPendingEvents(const Napi::CallbackInfo& info);
     Napi::Value getFailedSubscriptions(const Napi::CallbackInfo& info);
 
+    // Release every TSFN. Each TSFN holds a strong reference to its JS
+    // callback (which typically closes over the JS Client), so keeping them
+    // after release() would pin the client and its uv handles forever.
+    void releaseCallbacks();
+
     Napi::Value setDeskshareParams(const Napi::CallbackInfo& info);
     Napi::Value setAudioParams(const Napi::CallbackInfo& info);
     Napi::Value setVideoParams(const Napi::CallbackInfo& info);
@@ -167,12 +172,34 @@ Napi::Value NodeClient::poll(const Napi::CallbackInfo& info) {
     }
 }
 
+void NodeClient::releaseCallbacks() {
+    auto drop = [](Napi::ThreadSafeFunction& tsfn) {
+        if (tsfn) {
+            tsfn.Release();   // already-queued calls are still delivered
+            tsfn = Napi::ThreadSafeFunction();
+        }
+    };
+    drop(tsfn_join_confirm_);
+    drop(tsfn_session_update_);
+    drop(tsfn_user_update_);
+    drop(tsfn_ds_data_);
+    drop(tsfn_audio_data_);
+    drop(tsfn_video_data_);
+    drop(tsfn_transcript_data_);
+    drop(tsfn_chat_data_);
+    drop(tsfn_leave_);
+    drop(tsfn_event_ex_);
+    drop(tsfn_participant_video_);
+    drop(tsfn_video_subscribed_);
+}
+
 Napi::Value NodeClient::release(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
 
     try {
-        client_->release();
+        client_->release();   // SDK handle freed: no further SDK callbacks
+        releaseCallbacks();
         return Napi::Boolean::New(env, true);
     } catch (const rtms::Exception& e) {
         Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
@@ -1012,18 +1039,7 @@ NodeClient::NodeClient(const Napi::CallbackInfo& info)
 }
 
 NodeClient::~NodeClient() {
-    if (tsfn_join_confirm_) tsfn_join_confirm_.Release();
-    if (tsfn_session_update_) tsfn_session_update_.Release();
-    if (tsfn_user_update_) tsfn_user_update_.Release();
-    if (tsfn_ds_data_) tsfn_ds_data_.Release();
-    if (tsfn_audio_data_) tsfn_audio_data_.Release();
-    if (tsfn_video_data_) tsfn_video_data_.Release();
-    if (tsfn_transcript_data_) tsfn_transcript_data_.Release();
-    if (tsfn_chat_data_) tsfn_chat_data_.Release();
-    if (tsfn_leave_) tsfn_leave_.Release();
-    if (tsfn_event_ex_) tsfn_event_ex_.Release();
-    if (tsfn_participant_video_) tsfn_participant_video_.Release();
-    if (tsfn_video_subscribed_) tsfn_video_subscribed_.Release();
+    releaseCallbacks();
 }
 
 Napi::Value NodeClient::initialize(const Napi::CallbackInfo& info) {

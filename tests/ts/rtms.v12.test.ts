@@ -249,6 +249,32 @@ describe('v1.2 features — real built module', () => {
       ]));
     });
 
+    test('string log levels are accepted (Python parity)', () => {
+      const r = evalModule(`
+        const records = [];
+        rtms.configureLogger({ level: 'debug', sink: (rec) => records.push(rec) });
+        delete process.env.ZM_RTMS_WEBHOOK_SECRET;
+        rtms.createWebhookHandler(() => {}, '/x');   // logs the "DISABLED" warning
+        out({ native: rtms._setLogLevel === undefined ? null : undefined, levels: records.map((x) => x.levelName) });
+      `);
+      expect(r.levels).toEqual(expect.arrayContaining(['warn']));
+    });
+
+    test('a released client does not keep the process alive (TSFNs released)', () => {
+      const script = `
+        import * as _mod from ${JSON.stringify(BUILD)};
+        const rtms = _mod.default;
+        const c = new rtms.Client();
+        c.onAudioData(() => {}); c.onTranscriptData(() => {}); c.onLeave(() => {});
+        c.onJoinConfirm(() => {}); c.onActiveSpeakerEvent(() => {});
+        c.release();
+        // no process.exit(): the event loop must drain on its own
+      `;
+      expect(() => execFileSync(process.execPath, ['--input-type=module', '--eval', script], {
+        env: { ...process.env, ZM_RTMS_LOG_LEVEL: 'error' }, stdio: 'ignore', timeout: 10000,
+      })).not.toThrow();
+    });
+
     test('LogLevel.OFF silences the sink entirely', () => {
       const r = evalModule(`
         const records = [];
@@ -292,6 +318,19 @@ describe('v1.2 features — real built module', () => {
       `);
       expect(r.viaOauth).toMatch(/Webhook secret is required/);
       expect(r.viaEnv).toBe(true);
+    });
+
+    test('debug diagnostics never log the full computed signature', () => {
+      const v = VECTORS.signatures[0];
+      const r = evalModule(`
+        const records = [];
+        rtms.configureLogger({ level: rtms.LogLevel.TRACE, sink: (rec) => records.push(rec) });
+        const v = ${JSON.stringify(v)};
+        rtms.verifyWebhookSignature(v.body, v.timestamp, 'v0=' + 'c'.repeat(64), ${JSON.stringify(VECTORS.secret)}, { toleranceSeconds: 0 });
+        out(JSON.stringify(records));
+      `, { ZM_RTMS_DEBUG_SIGNATURES: 'true' });
+      expect(r).toContain('computedPrefix');
+      expect(r).not.toContain(v.signature.slice(3));   // full HMAC must not appear
     });
 
     test('webhookValidationResponse matches vector and rejects unsafe tokens', () => {
@@ -390,7 +429,7 @@ describe('v1.2 features — real built module', () => {
         results.array = await send('POST', '/zoom', '[1,2]');
         results.ok = await send('POST', '/zoom', '{"event":"meeting.rtms_stopped"}');
       `);
-      expect([413, 0]).toContain(r.results.big.status);   // 0 = connection closed while still writing
+      expect(r.results.big.status).toBe(413);   // bounded drain: the client sees the status, not a reset
       expect(r.results.array.status).toBe(400);
       expect(r.results.ok.status).toBe(200);
       expect(r.events).toEqual(['meeting.rtms_stopped']);
