@@ -8,10 +8,15 @@ import sys
 import traceback
 import asyncio
 import inspect
+import logging
+import re
+import socket
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Callable, Dict, Any, Optional, Union, List, Tuple
+from typing import Callable, Dict, Any, Optional, Union, List, Tuple, Mapping
 from enum import IntEnum, Enum
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ._rtms import (
     # Classes
@@ -38,6 +43,16 @@ from ._rtms import (
     EVENT_PARTICIPANT_VIDEO_ON, EVENT_PARTICIPANT_VIDEO_OFF,
     EVENT_CONSUMER_ANSWERED, EVENT_CONSUMER_END,
     EVENT_USER_ANSWERED, EVENT_USER_END, EVENT_USER_HOLD, EVENT_USER_UNHOLD,
+    EVENT_CHAT_GROUP_CREATE, EVENT_CHAT_GROUP_DELETE, EVENT_CHAT_GROUP_MEMBERS_ADD,
+    EVENT_CHAT_GROUP_MEMBERS_DELETE, EVENT_CHAT_GROUP_MEMBER_STATUS_UPDATE,
+
+    # Platform / SDK capabilities
+    SDK_FEATURES as _SDK_FEATURES, SDK_PLATFORM,
+
+    # Core log plumbing (private)
+    _set_log_level as _native_set_log_level,
+    _attach_log_queue as _native_attach_log_queue,
+    _drain_logs as _native_drain_logs,
 
     # Status code constants
     RTMS_SDK_FAILURE, RTMS_SDK_OK, RTMS_SDK_TIMEOUT,
@@ -61,6 +76,10 @@ from ._rtms import (
     MessageType as _MessageType,
     StopReason as _StopReason,
     TranscriptLanguage as _TranscriptLanguage,
+    ZccVoiceEventType as _ZccVoiceEventType,
+    EventCode as _EventCode,
+    TransportProtocol as _TransportProtocol,
+    MessageFormat as _MessageFormat,
 )
 
 # Convert raw C++ dicts to IntEnum for Pythonic dot-notation access
@@ -81,16 +100,19 @@ EventType         = IntEnum("EventType",          _EventType)
 MessageType       = IntEnum("MessageType",        _MessageType)
 StopReason        = IntEnum("StopReason",         _StopReason)
 TranscriptLanguage = IntEnum("TranscriptLanguage", _TranscriptLanguage)
+ZccVoiceEventType = IntEnum("ZccVoiceEventType", _ZccVoiceEventType)
+EventCode         = IntEnum("EventCode",          _EventCode)
+TransportProtocol = IntEnum("TransportProtocol",  _TransportProtocol)
+MessageFormat     = IntEnum("MessageFormat",      _MessageFormat)
 
-
-# Set up logging
-_log_level = os.getenv('ZM_RTMS_LOG_LEVEL', 'info').lower()
-_log_format = os.getenv('ZM_RTMS_LOG_FORMAT', 'progressive').lower()
-_log_enabled = os.getenv('ZM_RTMS_LOG_ENABLED', 'true').lower() != 'false'
+# Capabilities of the RTMS SDK this module was built against (1 = supported).
+# A plain dict (not IntEnum): values are 0/1 flags, which IntEnum would alias.
+SDK_FEATURES: Dict[str, int] = dict(_SDK_FEATURES)
 
 
 class LogLevel(IntEnum):
     """Available log levels for RTMS SDK logging"""
+    OFF = -1
     ERROR = 0
     WARN = 1
     INFO = 2
@@ -101,6 +123,38 @@ class LogFormat(str, Enum):
     """Available log output formats"""
     PROGRESSIVE = 'progressive'
     JSON = 'json'
+
+_LEVEL_NAMES = ['ERROR', 'WARN', 'INFO', 'DEBUG', 'TRACE']
+_LEVEL_BY_NAME = {
+    'off': LogLevel.OFF, 'none': LogLevel.OFF,
+    'error': LogLevel.ERROR, 'warn': LogLevel.WARN, 'warning': LogLevel.WARN,
+    'info': LogLevel.INFO, 'debug': LogLevel.DEBUG, 'trace': LogLevel.TRACE,
+}
+
+# Python logging level for TRACE (below DEBUG=10)
+TRACE_LOGGING_LEVEL = 5
+logging.addLevelName(TRACE_LOGGING_LEVEL, 'TRACE')
+_PY_LOGGING_LEVELS = {
+    LogLevel.ERROR: logging.ERROR, LogLevel.WARN: logging.WARNING, LogLevel.INFO: logging.INFO,
+    LogLevel.DEBUG: logging.DEBUG, LogLevel.TRACE: TRACE_LOGGING_LEVEL,
+}
+
+
+def _parse_level(value) -> LogLevel:
+    if isinstance(value, LogLevel):
+        return value
+    if isinstance(value, int):
+        return LogLevel(max(-1, min(4, value)))
+    return _LEVEL_BY_NAME.get(str(value).lower(), LogLevel.INFO)
+
+
+# Set up logging (environment variables; configure_logger() overrides)
+_log_level: LogLevel = _parse_level(os.getenv('ZM_RTMS_LOG_LEVEL', 'info'))
+_log_format = os.getenv('ZM_RTMS_LOG_FORMAT', 'progressive').lower()
+_log_enabled = os.getenv('ZM_RTMS_LOG_ENABLED', 'true').lower() != 'false'
+# 'print' (default, unchanged v1.x output) or 'logging' (stdlib logging module)
+_log_backend = os.getenv('ZM_RTMS_LOG_BACKEND', 'print').lower()
+_log_sink: Optional[Callable[[dict], None]] = None
 
 # Global webhook server
 _webhook_server = None
@@ -113,54 +167,104 @@ _running = False
 _stop_event = threading.Event()
 _run_executor: Optional['Executor'] = None
 
-def _log(level, component, message, details=None):
-    """Log a message at the specified level"""
 
-    # Check if logging is enabled
-    if not _log_enabled:
+_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
+
+def _escape_control_chars(value: str) -> str:
+    """Escape control characters so untrusted input cannot forge log lines."""
+    return _CONTROL_CHARS.sub(lambda m: {'\n': '\\n', '\r': '\\r', '\t': '\\t'}.get(m.group(0), '\\x%02x' % ord(m.group(0))),
+                              value)
+
+
+def _effective_level() -> LogLevel:
+    return _log_level if _log_enabled else LogLevel.OFF
+
+
+def _sync_native_level() -> None:
+    """Apply the wrapper log level to the native core so both layers filter alike."""
+    try:
+        _native_set_log_level(int(_effective_level()))
+    except Exception:
+        pass
+
+
+def _emit(level: LogLevel, component: str, message: str, details=None, *,
+          timestamp: Optional[float] = None, stream_id: str = '', source: str = 'python') -> None:
+    level = _parse_level(level)
+    if level == LogLevel.OFF or not _log_enabled or _log_level == LogLevel.OFF or level > _log_level:
         return
 
-    # Convert level name to enum value if it's a string
-    if isinstance(level, str):
-        level_map = {
-            'error': LogLevel.ERROR,
-            'warn': LogLevel.WARN,
-            'info': LogLevel.INFO,
-            'debug': LogLevel.DEBUG,
-            'trace': LogLevel.TRACE
-        }
-        level = level_map.get(level.lower(), LogLevel.INFO)
+    ts = timestamp if timestamp is not None else time.time()
 
-    # Check if we should log this level
-    target_level = LogLevel[_log_level.upper()] if _log_level.upper() in LogLevel.__members__ else LogLevel.INFO
-    if level > target_level:
+    sink = _log_sink
+    if sink is not None:
+        try:
+            sink({
+                'timestamp': datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec='milliseconds'),
+                'level': int(level),
+                'level_name': _LEVEL_NAMES[level].lower(),
+                'component': component,
+                'message': message,
+                'details': details,
+                'stream_id': stream_id or None,
+                'source': source,
+            })
+        except Exception:
+            pass  # a failing custom sink must never break the SDK
         return
-    
-    # Format the log message
-    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    level_names = ['ERROR', 'WARN', 'INFO', 'DEBUG', 'TRACE']
-    
+
+    if _log_backend == 'logging':
+        logger = logging.getLogger(f'rtms.{component}')
+        extra = {'rtms_component': component, 'rtms_stream_id': stream_id or None, 'rtms_details': details}
+        logger.log(_PY_LOGGING_LEVELS[level], message, extra=extra)
+        return
+
+    # Default 'print' backend (unchanged v1.x format)
+    timestamp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
     if _log_format == 'json':
         log_data = {
-            'timestamp': timestamp,
-            'level': level_names[level].lower(),
+            'timestamp': timestamp_str,
+            'level': _LEVEL_NAMES[level].lower(),
             'component': component,
             'message': message
         }
+        if stream_id:
+            log_data['stream_id'] = stream_id
         if details:
             log_data['details'] = details
-        log_str = json.dumps(log_data)
+        log_str = json.dumps(log_data, default=str)
     else:
-        # Progressive format
         padded_component = component.ljust(8)
-        padded_level = level_names[level].ljust(5)
-        log_str = f"{padded_component} | {timestamp} | {padded_level} | {message}"
-    
+        padded_level = _LEVEL_NAMES[level].ljust(5)
+        prefix = f"[{stream_id}] " if stream_id else ''
+        log_str = f"{padded_component} | {timestamp_str} | {padded_level} | {prefix}{_escape_control_chars(message)}"
+
     # Output to the appropriate stream
     if level <= LogLevel.ERROR:
         print(log_str, file=sys.stderr)
     else:
         print(log_str)
+
+
+def _log(level, component, message, details=None):
+    """Log a message at the specified level"""
+    _emit(_parse_level(level), component, message, details)
+
+
+def _drain_native_logs() -> None:
+    """Forward records buffered by the native C++ core to the Python logger."""
+    try:
+        records = _native_drain_logs()
+    except Exception:
+        return
+    for ts_ms, level, component, message, stream_id in records:
+        _emit(_parse_level(level), component, message, timestamp=ts_ms / 1000.0,
+              stream_id=stream_id, source='native')
+
+
+def log_trace(component, message, details=None):
+    """Log a trace message"""
+    _log(LogLevel.TRACE, component, message, details)
 
 def log_debug(component, message, details=None):
     """Log a debug message"""
@@ -179,21 +283,56 @@ def log_error(component, message, details=None):
     _log(LogLevel.ERROR, component, message, details)
 
 def configure_logger(options: dict):
-    """Configure the logger with the specified options"""
-    global _log_level, _log_format, _log_enabled
+    """Configure the logger.
+
+    Args:
+        options: dict with any of
+            level:   LogLevel or name ('off', 'error', 'warn', 'info', 'debug', 'trace').
+                     Also applied to the native C++ core.
+            format:  'progressive' or 'json' (print backend)
+            enabled: bool
+            backend: 'print' (default) or 'logging' to route records through the
+                     standard logging module (loggers named 'rtms.<component>';
+                     TRACE maps to level 5). Same as ZM_RTMS_LOG_BACKEND.
+            sink:    callable(record: dict) receiving every record instead of the
+                     backend (keys: timestamp, level, level_name, component,
+                     message, details, stream_id, source). None restores the backend.
+    """
+    global _log_level, _log_format, _log_enabled, _log_backend, _log_sink
 
     if 'level' in options:
-        _log_level = options['level']
+        _log_level = _parse_level(options['level'])
 
     if 'format' in options:
-        _log_format = options['format']
+        _log_format = str(getattr(options['format'], 'value', options['format'])).lower()
 
     if 'enabled' in options:
-        _log_enabled = options['enabled']
+        _log_enabled = bool(options['enabled'])
 
-    log_info('logger', f"Logger configured: level={_log_level}, format={_log_format}, enabled={_log_enabled}")
+    if 'backend' in options:
+        backend = str(options['backend']).lower()
+        if backend not in ('print', 'logging'):
+            raise ValueError("backend must be 'print' or 'logging'")
+        _log_backend = backend
 
-    log_debug("rtms", "Importing _rtms module")
+    if 'sink' in options:
+        sink = options['sink']
+        if sink is not None and not callable(sink):
+            raise TypeError("sink must be callable or None")
+        _log_sink = sink
+
+    _sync_native_level()
+    log_info('logger', f"Logger configured: level={_log_level.name.lower()}, format={_log_format}, "
+                       f"enabled={_log_enabled}, backend={_log_backend}, sink={'custom' if _log_sink else 'none'}")
+
+
+# Route native core logs through this logger (instead of stderr) and apply the
+# environment-configured level to the core.
+try:
+    _native_attach_log_queue()
+except Exception:
+    pass
+_sync_native_level()
 
 # Find a suitable CA certificate file for SSL verification
 def find_ca_certificate(specified_path=None):
@@ -255,6 +394,315 @@ def generate_signature(client, secret, uuid, rtms_stream_id):
 
     return signature
 
+# ============================================================================
+# Webhook signature verification
+# ============================================================================
+
+_DEFAULT_WEBHOOK_MAX_BODY = 1024 * 1024
+_DEFAULT_SIGNATURE_TOLERANCE_S = 300
+# Zoom plainToken values never contain ':'; rejecting it prevents signature
+# forgery through the validation endpoint.
+_PLAIN_TOKEN_PATTERN = re.compile(r'^[A-Za-z0-9._~-]{8,128}$')
+
+
+def _resolve_webhook_secret(secret: Optional[str] = None) -> Optional[str]:
+    return secret or os.getenv('ZM_RTMS_WEBHOOK_SECRET') or None
+
+
+def _webhook_body_to_bytes(body) -> bytes:
+    if isinstance(body, (bytes, bytearray, memoryview)):
+        return bytes(body)
+    if isinstance(body, str):
+        return body.encode('utf-8')
+    # Parsed object: reproduce compact JSON.stringify output (what Zoom signs).
+    return json.dumps(body, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+
+
+def _secret_fingerprint(secret: str) -> str:
+    return hashlib.sha256(secret.encode('utf-8')).hexdigest()[:8]
+
+
+def _check_webhook_signature(body: bytes, timestamp: Optional[str], signature: Optional[str],
+                             secret: str, tolerance_seconds: int) -> dict:
+    result = {'valid': False, 'reason': None, 'expected': None, 'skew_seconds': None, 'body_length': len(body)}
+    if not timestamp or not signature:
+        result['reason'] = 'missing-headers'
+        return result
+    if tolerance_seconds and tolerance_seconds > 0:
+        try:
+            ts = float(timestamp)
+            ts_seconds = ts / 1000.0 if ts > 1e12 else ts   # seconds expected; tolerate ms
+            skew = round(time.time() - ts_seconds)
+        except (TypeError, ValueError):
+            skew = None
+        result['skew_seconds'] = skew
+        if skew is None or abs(skew) > tolerance_seconds:
+            result['reason'] = 'stale-timestamp'
+            return result
+    message = b'v0:' + str(timestamp).encode('utf-8') + b':' + body
+    expected = 'v0=' + hmac.new(secret.encode('utf-8'), message, hashlib.sha256).hexdigest()
+    result['expected'] = expected
+    result['valid'] = hmac.compare_digest(expected.encode('utf-8'), str(signature).encode('utf-8'))
+    if not result['valid']:
+        result['reason'] = 'mismatch'
+    return result
+
+
+def _log_signature_failure(check: dict, body: bytes, timestamp, signature, secret: str) -> None:
+    if os.getenv('ZM_RTMS_DEBUG_SIGNATURES', '').lower() == 'true':
+        text = body.decode('utf-8', errors='replace')
+        log_warn('webhook', f"Webhook signature verification failed ({check['reason']})", {
+            'reason': check['reason'],
+            'received': signature,
+            'computed': check['expected'],
+            'timestamp': timestamp,
+            'now': int(time.time()),
+            'skew_seconds': check['skew_seconds'],
+            'body_length': check['body_length'],
+            'body_head': text[:100],
+            'body_tail': text[-100:] if len(text) > 100 else None,
+            'secret_length': len(secret),
+            'secret_sha256_prefix': _secret_fingerprint(secret),
+        })
+    else:
+        log_warn('webhook', f"Webhook signature verification failed ({check['reason']}); "
+                            "set ZM_RTMS_DEBUG_SIGNATURES=true for details")
+
+
+def verify_webhook_signature(payload, timestamp: Optional[str], signature: Optional[str],
+                             secret: Optional[str] = None, tolerance_seconds: int = _DEFAULT_SIGNATURE_TOLERANCE_S) -> bool:
+    """Verify a Zoom webhook request signature (``x-zm-signature``).
+
+    Pass the raw request body (``bytes``/``str``) whenever possible. A parsed
+    ``dict`` is re-serialized as compact JSON (``separators=(',', ':')``,
+    ``ensure_ascii=False``), which matches what Zoom signs for typical payloads.
+
+    Args:
+        payload: Raw request body (preferred) or the parsed payload dict
+        timestamp: ``x-zm-request-timestamp`` header value
+        signature: ``x-zm-signature`` header value
+        secret: Webhook Secret Token (defaults to ``ZM_RTMS_WEBHOOK_SECRET``).
+            This is NOT the OAuth client secret (``ZM_RTMS_SECRET``).
+        tolerance_seconds: Replay window for the timestamp (default 300, 0 disables)
+
+    Returns:
+        bool: True when the signature is valid and the timestamp is fresh
+
+    Raises:
+        ValueError: if no secret is available
+    """
+    key = _resolve_webhook_secret(secret)
+    if not key:
+        raise ValueError('Webhook secret is required: pass the Secret Token or set ZM_RTMS_WEBHOOK_SECRET')
+    body = _webhook_body_to_bytes(payload)
+    check = _check_webhook_signature(body, timestamp, signature, key, tolerance_seconds)
+    if not check['valid'] and os.getenv('ZM_RTMS_DEBUG_SIGNATURES', '').lower() == 'true':
+        _log_signature_failure(check, body, timestamp, signature, key)
+    return check['valid']
+
+verifyWebhookSignature = verify_webhook_signature
+
+
+def webhook_validation_response(plain_token: str, secret: Optional[str] = None) -> dict:
+    """Build the response for Zoom's ``endpoint.url_validation`` challenge.
+
+    Only call this for requests whose signature you have verified.
+
+    Returns:
+        dict: ``{"plainToken": ..., "encryptedToken": ...}`` to send with status 200
+
+    Raises:
+        ValueError: if the secret is missing or the token is malformed
+    """
+    key = _resolve_webhook_secret(secret)
+    if not key:
+        raise ValueError('Webhook secret is required: pass the Secret Token or set ZM_RTMS_WEBHOOK_SECRET')
+    if not isinstance(plain_token, str) or not _PLAIN_TOKEN_PATTERN.match(plain_token):
+        raise ValueError('Invalid plainToken')
+    encrypted = hmac.new(key.encode('utf-8'), plain_token.encode('utf-8'), hashlib.sha256).hexdigest()
+    return {'plainToken': plain_token, 'encryptedToken': encrypted}
+
+webhookValidationResponse = webhook_validation_response
+
+
+def _header(headers: Mapping, name: str) -> Optional[str]:
+    """Case-insensitive header lookup for any mapping."""
+    if headers is None:
+        return None
+    getter = getattr(headers, 'get', None)
+    if getter is not None:
+        value = getter(name)
+        if value is None:
+            value = getter(name.title())
+        if value is not None:
+            return value
+    lowered = name.lower()
+    try:
+        for key, value in headers.items():
+            if str(key).lower() == lowered:
+                return value
+    except AttributeError:
+        pass
+    return None
+
+
+class WebhookResult:
+    """Result of a framework-agnostic webhook handler call (see :func:`webhook_handler`)."""
+
+    __slots__ = ('status', 'body', 'headers', 'payload')
+
+    def __init__(self, status: int, body: dict, payload: Optional[dict] = None):
+        self.status = status
+        self.body = body
+        self.headers = {'Content-Type': 'application/json'}
+        self.payload = payload
+
+    def json(self) -> str:
+        return json.dumps(self.body)
+
+    def __repr__(self) -> str:
+        return f"WebhookResult(status={self.status}, body={self.body!r})"
+
+
+def _process_webhook(raw_body: bytes, headers: Mapping, secret: Optional[str], verify: bool,
+                     tolerance_seconds: int) -> Tuple['WebhookResult', Optional[dict]]:
+    """Shared request processing for WebhookHandler and webhook_handler().
+
+    Returns (result, payload_to_dispatch). payload_to_dispatch is None when the
+    request was fully answered here (error, url_validation).
+    """
+    try:
+        payload = json.loads(raw_body.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        log_error('webhook', f'Error parsing webhook JSON: {e}')
+        return WebhookResult(400, {'error': 'Invalid JSON received'}), None
+
+    if not isinstance(payload, dict):
+        return WebhookResult(400, {'error': 'Invalid webhook payload: expected a JSON object'}), None
+
+    if not isinstance(payload.get('event'), str):
+        log_warn('webhook', "Received webhook payload missing required 'event' field")
+        return WebhookResult(400, {'error': 'Invalid webhook payload: missing required event field'}), None
+
+    if verify and secret:
+        timestamp = _header(headers, 'x-zm-request-timestamp')
+        signature = _header(headers, 'x-zm-signature')
+        check = _check_webhook_signature(raw_body, timestamp, signature, secret, tolerance_seconds)
+        if not check['valid']:
+            _log_signature_failure(check, raw_body, timestamp, signature, secret)
+            return WebhookResult(401, {'error': 'Unauthorized'}), None
+
+    if payload.get('event') == 'endpoint.url_validation' and secret:
+        try:
+            body = webhook_validation_response((payload.get('payload') or {}).get('plainToken'), secret)
+            log_info('webhook', 'Answered endpoint.url_validation challenge')
+            return WebhookResult(200, body, payload), None
+        except ValueError as e:
+            log_warn('webhook', f'Rejected endpoint.url_validation: {e}')
+            return WebhookResult(400, {'error': 'Invalid validation request'}), None
+
+    log_info('webhook', f"Received event: {payload.get('event', 'unknown')}")
+    log_trace('webhook', f'Received webhook payload: {payload}')
+    return WebhookResult(200, {'status': 'ok'}, payload), payload
+
+
+def _warn_unverified_webhooks() -> None:
+    log_warn('webhook', 'Webhook signature verification is DISABLED: anyone who can reach this endpoint can send '
+                        'forged events. Set ZM_RTMS_WEBHOOK_SECRET to your Zoom app Secret Token '
+                        '(verification is enforced by default in 2.0).')
+
+
+def _resolve_verify(secret: Optional[str], verify: Optional[bool]) -> bool:
+    effective = bool(secret) if verify is None else bool(verify)
+    if effective and not secret:
+        raise ValueError('Webhook signature verification requires a secret: pass secret= or set ZM_RTMS_WEBHOOK_SECRET')
+    if not effective:
+        _warn_unverified_webhooks()
+    return effective
+
+
+def webhook_handler(callback: Callable[[dict], Any], *, secret: Optional[str] = None,
+                    verify: Optional[bool] = None,
+                    tolerance_seconds: int = _DEFAULT_SIGNATURE_TOLERANCE_S) -> Callable[..., 'WebhookResult']:
+    """Create a framework-agnostic Zoom webhook handler.
+
+    The returned function takes ``(body, headers)`` — the raw request body
+    (``bytes``/``str``, preferred) or parsed ``dict``, and a headers mapping —
+    and returns a :class:`WebhookResult` with ``status``, ``body`` (dict) and
+    ``headers``. It parses and validates the payload, verifies
+    ``x-zm-signature`` when a secret is configured, answers
+    ``endpoint.url_validation`` automatically, and calls ``callback(payload)``
+    for every other event. Coroutine callbacks are awaited by
+    :func:`webhook_handler_async`; the sync handler schedules them with
+    ``asyncio.run`` if no loop is running.
+
+    Example (FastAPI)::
+
+        handler = rtms.webhook_handler(on_event)
+
+        @app.post('/zoom')
+        async def zoom(request: Request):
+            result = handler(await request.body(), request.headers)
+            return JSONResponse(result.body, status_code=result.status)
+
+    Args:
+        callback: Called with the parsed payload dict
+        secret: Webhook Secret Token (defaults to ``ZM_RTMS_WEBHOOK_SECRET``)
+        verify: Verify signatures (default: True when a secret is available)
+        tolerance_seconds: Replay window (default 300, 0 disables)
+    """
+    key = _resolve_webhook_secret(secret)
+    do_verify = _resolve_verify(key, verify)
+
+    def handle(body, headers: Optional[Mapping] = None) -> WebhookResult:
+        result, payload = _process_webhook(_webhook_body_to_bytes(body), headers or {}, key, do_verify, tolerance_seconds)
+        if payload is not None:
+            try:
+                ret = callback(payload)
+                if inspect.isawaitable(ret):
+                    try:
+                        asyncio.get_running_loop().create_task(ret)
+                    except RuntimeError:
+                        asyncio.run(ret)
+            except Exception as e:
+                log_error('webhook', f'Error in webhook callback: {e}')
+                return WebhookResult(500, {'error': 'Internal Server Error'})
+        return result
+
+    return handle
+
+
+def webhook_handler_async(callback: Callable[[dict], Any], *, secret: Optional[str] = None,
+                          verify: Optional[bool] = None,
+                          tolerance_seconds: int = _DEFAULT_SIGNATURE_TOLERANCE_S) -> Callable[..., Any]:
+    """Async variant of :func:`webhook_handler` (awaits coroutine callbacks).
+
+    Example (aiohttp)::
+
+        handler = rtms.webhook_handler_async(on_event)
+
+        async def zoom(request):
+            result = await handler(await request.read(), request.headers)
+            return web.json_response(result.body, status=result.status)
+    """
+    key = _resolve_webhook_secret(secret)
+    do_verify = _resolve_verify(key, verify)
+
+    async def handle(body, headers: Optional[Mapping] = None) -> WebhookResult:
+        result, payload = _process_webhook(_webhook_body_to_bytes(body), headers or {}, key, do_verify, tolerance_seconds)
+        if payload is not None:
+            try:
+                ret = callback(payload)
+                if inspect.isawaitable(ret):
+                    await ret
+            except Exception as e:
+                log_error('webhook', f'Error in webhook callback: {e}')
+                return WebhookResult(500, {'error': 'Internal Server Error'})
+        return result
+
+    return handle
+
+
 class WebhookResponse:
     """Wrapper for HTTP response to allow custom responses in raw webhook callbacks"""
     def __init__(self, handler):
@@ -293,36 +741,116 @@ class WebhookResponse:
         self._sent = True
 
 class WebhookHandler(BaseHTTPRequestHandler):
+    # Per-connection socket timeout: a slow or stalled client cannot block the
+    # (single-threaded) server indefinitely.
+    timeout = 10
+
+    #: Raw request body (bytes) of the current request. Raw webhook callbacks
+    #: (payload, request, response) can verify signatures against
+    #: ``request.raw_body`` — the exact bytes Zoom signed.
+    raw_body: bytes = b''
+
+    def _send_json(self, status: int, body: Optional[dict], extra_headers: Optional[dict] = None):
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        if body is not None:
+            self.wfile.write(json.dumps(body).encode('utf-8'))
+
+    def _path_matches(self) -> bool:
+        return urlsplit(self.path).path == self.server.webhook_path
+
+    def _discard_body(self, limit: int = 64 * 1024) -> None:
+        """Read (and drop) up to `limit` bytes of an unwanted request body.
+
+        Replying and closing while request bytes are still unread makes the
+        kernel send a TCP reset, so clients see "connection reset" instead of
+        the status code. Larger bodies are left unread and the connection is
+        closed after the response.
+        """
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return
+        if length > limit:
+            self.close_connection = True
+            return
+        try:
+            self.rfile.read(length)
+        except (OSError, socket.timeout):
+            self.close_connection = True
+
+    def do_GET(self):
+        # Health checks (ALB, Kubernetes, GCP) probe the webhook path with GET
+        if not self._path_matches():
+            self._send_json(404, {'error': 'Not Found'})
+            return
+        self._send_json(200, {'status': 'ok'})
+
+    def do_HEAD(self):
+        if not self._path_matches():
+            self._send_json(404, None)
+            return
+        self._send_json(200, None)
+
+    def _method_not_allowed(self):
+        self._discard_body()
+        if not self._path_matches():
+            self._send_json(404, {'error': 'Not Found'})
+            return
+        self._send_json(405, {'error': 'Method Not Allowed'}, {'Allow': 'GET, HEAD, POST'})
+
+    do_PUT = do_DELETE = do_PATCH = _method_not_allowed
+
     def do_POST(self):
-        # Validate request path
-        if self.path != self.server.webhook_path:
+        # Validate request path (query strings are ignored)
+        if not self._path_matches():
+            self._discard_body()
             self.send_response(404)
             self.end_headers()
             self.wfile.write(b"Not Found")
             return
 
-        # Read and parse request body
-        content_length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(content_length)
+        # Validate Content-Length before reading anything
+        raw_length = self.headers.get('Content-Length')
+        try:
+            content_length = int(raw_length) if raw_length is not None else -1
+        except ValueError:
+            content_length = -1
+        if content_length < 0:
+            self._send_json(411 if raw_length is None else 400, {'error': 'Valid Content-Length required'})
+            return
+        max_body = getattr(self.server, 'webhook_max_body', _DEFAULT_WEBHOOK_MAX_BODY)
+        if content_length > max_body:
+            log_warn('webhook', f'Rejected webhook body larger than {max_body} bytes')
+            self._discard_body()          # drains modest overruns so the client sees the 413
+            self.close_connection = True
+            self._send_json(413, {'error': 'Payload Too Large'}, {'Connection': 'close'})
+            return
 
         try:
-            payload = json.loads(body.decode('utf-8'))
+            body = self.rfile.read(content_length)
+        except (socket.timeout, TimeoutError):
+            log_warn('webhook', 'Timed out reading webhook body')
+            self.close_connection = True
+            return
+        self.raw_body = body
 
-            # Validate required webhook fields
-            if not isinstance(payload.get('event'), str):
-                log_warn("webhook", "Received webhook payload missing required 'event' field")
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(b'{"error": "Invalid webhook payload: missing required event field"}')
+        try:
+            result, payload = _process_webhook(
+                body, self.headers,
+                getattr(self.server, 'webhook_secret', None),
+                getattr(self.server, 'webhook_verify', False),
+                getattr(self.server, 'webhook_tolerance', _DEFAULT_SIGNATURE_TOLERANCE_S))
+            if payload is None:
+                self._send_json(result.status, result.body)
                 return
 
-            event_type = payload.get('event', 'unknown')
-            log_info("webhook", f"Received event: {event_type}")
-            log_debug("webhook", f"Received webhook payload: {payload}")
-
             # Check callback arity to determine if it's a raw callback
-            import inspect
             sig = inspect.signature(self.server.webhook_callback)
             param_count = len(sig.parameters)
 
@@ -345,35 +873,37 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(b'{"status": "ok"}')
 
-        except json.JSONDecodeError as e:
-            log_error("webhook", f"Error parsing webhook JSON: {e}")
-            self.send_response(400)
-            self.end_headers()
-            self.wfile.write(b"Invalid JSON received")
         except Exception as e:
             log_error("webhook", f"Error processing webhook: {e}")
             traceback.print_exc()
-            self.send_response(500)
-            self.end_headers()
-            self.wfile.write(f"Internal error: {str(e)}".encode('utf-8'))
+            # Never echo exception details to unauthenticated callers
+            self._send_json(500, {'error': 'Internal Server Error'})
 
     def log_message(self, format, *args):
         # Override to suppress default logging
         pass
 
 class WebhookServer:
-    def __init__(self, port=8080, path='/'):
+    def __init__(self, port=8080, path='/', secret: Optional[str] = None, verify: Optional[bool] = None,
+                 max_body_size: int = _DEFAULT_WEBHOOK_MAX_BODY,
+                 tolerance_seconds: int = _DEFAULT_SIGNATURE_TOLERANCE_S):
         self.port = port
         self.path = path
         self.server = None
         self.server_thread = None
         self.callback = None
+        self.secret = _resolve_webhook_secret(secret)
+        self.verify = verify
+        self.max_body_size = max_body_size
+        self.tolerance_seconds = tolerance_seconds
     
     def start(self, callback):
         if self.server:
             return False
         
         try:
+            verify = _resolve_verify(self.secret, self.verify)
+
             class CustomWebhookServer(HTTPServer):
                 def __init__(self, server_address, RequestHandlerClass, webhook_callback, webhook_path):
                     super().__init__(server_address, RequestHandlerClass)
@@ -382,6 +912,10 @@ class WebhookServer:
             
             self.callback = callback
             self.server = CustomWebhookServer(('0.0.0.0', self.port), WebhookHandler, callback, self.path)
+            self.server.webhook_secret = self.secret
+            self.server.webhook_verify = verify
+            self.server.webhook_max_body = self.max_body_size
+            self.server.webhook_tolerance = self.tolerance_seconds
             
             log_debug("webhook", f"Starting webhook server on port {self.port} path {self.path}")
             self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -389,6 +923,8 @@ class WebhookServer:
 
             log_info("webhook", f"Listening for webhook events at http://localhost:{self.port}{self.path}")
             return True
+        except ValueError:
+            raise
         except Exception as e:
             log_error("webhook", f"Error starting webhook server: {e}")
             traceback.print_exc()
@@ -677,6 +1213,9 @@ class EventLoop:
             with self._clients_lock:
                 self._clients = [c for c in self._clients if c not in to_remove]
 
+        # Forward native core log records produced during these polls
+        _drain_native_logs()
+
     def run(self, stop_on_empty: bool = False) -> None:
         """
         Run the event loop on the current thread (blocking).
@@ -879,6 +1418,36 @@ class EventLoopPool:
 _default_loop: Optional[EventLoop] = None
 
 
+_ZOOM_MEDIA_HOST_SUFFIXES = ('.zoom.us', '.zoomgov.com')
+
+
+def _validate_join_identifier(name: str, value) -> None:
+    """join() identifiers must be non-empty strings without control characters."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f'{name} must be a non-empty string')
+    if len(value) > 1024:
+        raise ValueError(f'{name} is too long ({len(value)} characters)')
+    if _CONTROL_CHARS.search(value):
+        raise ValueError(f'{name} contains control characters')
+
+
+def _check_server_urls(server_urls: str) -> None:
+    """Warn (do not fail) when server_urls does not look like a Zoom media server.
+
+    Set ZM_RTMS_ALLOW_ANY_SERVER_URL=true to silence (proxies, test servers).
+    """
+    if os.getenv('ZM_RTMS_ALLOW_ANY_SERVER_URL', '').lower() == 'true':
+        return
+    for raw in [u.strip() for u in server_urls.split(',') if u.strip()]:
+        parts = urlsplit(raw)
+        host = (parts.hostname or '').lower()
+        zoom_host = any(host == suffix[1:] or host.endswith(suffix) for suffix in _ZOOM_MEDIA_HOST_SUFFIXES)
+        if parts.scheme != 'wss' or not zoom_host:
+            log_warn('client', f'server_urls entry "{raw}" is not a wss:// Zoom media server '
+                               '(*.zoom.us / *.zoomgov.com). Verify webhook signatures so forged events cannot '
+                               'redirect the SDK. Set ZM_RTMS_ALLOW_ANY_SERVER_URL=true to silence.')
+
+
 class Client(_ClientBase):
     """
     RTMS Client - provides real-time media streaming capabilities
@@ -925,6 +1494,11 @@ class Client(_ClientBase):
         self._sharing_callback = None
         self._media_interrupted_callback = None
         self._raw_event_callback = None
+
+        # Leave handling: the user's on_leave callback is chained with an internal
+        # hook that stops polling once the SDK reports the session ended.
+        self._user_leave_callback = None
+        self._leave_handler_registered = False
 
         # Register with global client registry
         with _clients_lock:
@@ -1047,8 +1621,16 @@ class Client(_ClientBase):
             if not server_urls:
                 raise ValueError("server_urls is required")
 
+            _validate_join_identifier('meeting_uuid/webinar_uuid/session_id/engagement_id', instance_id)
+            _validate_join_identifier('rtms_stream_id', rtms_stream_id)
+            _validate_join_identifier('server_urls', server_urls)
+            _check_server_urls(server_urls)
+
             if not signature:
                 signature = generate_signature(client_id, secret, instance_id, rtms_stream_id)
+
+            # Stop polling automatically when the SDK reports the session ended
+            self._ensure_leave_handler()
 
             self._polling_interval = poll_interval
 
@@ -1083,6 +1665,8 @@ class Client(_ClientBase):
             log_error("client", f"Error in _do_alloc_and_join: {e}")
             traceback.print_exc()
             raise
+        finally:
+            _drain_native_logs()
 
     def _initialize_rtms(self, ca_path=None):
         """Initialize the RTMS SDK with the best available CA certificate"""
@@ -1178,6 +1762,52 @@ class Client(_ClientBase):
         super().on_transcript_data(self._wrap_callback(callback))
 
     onTranscriptData = on_transcript_data
+
+    def on_chat_data(self, callback) -> None:
+        """Register a meeting chat callback (2026-11 SDK). Supports executor and async coroutines.
+
+        The callback receives ``(data: bytes, size: int, timestamp: int, metadata: Metadata)``.
+
+        When chat is not supported by this platform's RTMS SDK
+        (``rtms.SDK_FEATURES['CHAT'] == 0``) a warning is logged and the
+        callback never fires.
+        """
+        super().on_chat_data(self._wrap_callback(callback))
+        _drain_native_logs()
+
+    onChatData = on_chat_data
+
+    # ========================================================================
+    # Leave handling
+    # ========================================================================
+
+    def _ensure_leave_handler(self) -> None:
+        if self._leave_handler_registered:
+            return
+        self._leave_handler_registered = True
+
+        def leave_hook(reason):
+            try:
+                if self._user_leave_callback is not None:
+                    self._user_leave_callback(reason)
+            except Exception as e:
+                log_error('client', f'Error in on_leave callback: {e}')
+            finally:
+                # The EventLoop drops clients whose _running is False.
+                log_debug('client', f'Session ended (reason {reason}); stopping polling')
+                self._running = False
+
+        super().on_leave(leave_hook)
+
+    def on_leave(self, callback) -> None:
+        """Register a callback for when the client leaves the session.
+
+        Polling of this client stops automatically after the callback returns.
+        """
+        self._user_leave_callback = callback
+        self._ensure_leave_handler()
+
+    onLeave = on_leave
 
     # ========================================================================
     # Context Manager
@@ -1322,13 +1952,21 @@ class Client(_ClientBase):
         Note: Calling on_participant_event() automatically subscribes to
         EVENT_PARTICIPANT_JOIN and EVENT_PARTICIPANT_LEAVE events.
 
+        Subscriptions made before join() are queued and sent once the join is
+        confirmed. Use get_pending_events(), get_subscribed_events() and
+        get_failed_subscriptions() to inspect their state.
+
         Args:
             events: List of event type constants (e.g., [EVENT_PARTICIPANT_JOIN, EVENT_PARTICIPANT_LEAVE])
 
-        Returns:
-            bool: True if subscription was successful
+        Raises:
+            RTMSException: if the SDK rejects an immediate (post-join) subscription
         """
-        return super().subscribe_event(events)
+        log_trace('events', f'subscribe_event {list(events)}')
+        try:
+            return super().subscribe_event(events)
+        finally:
+            _drain_native_logs()
 
     # camelCase legacy alias
     subscribeEvent = subscribe_event
@@ -1363,6 +2001,7 @@ class Client(_ClientBase):
             try:
                 data = json.loads(event_data)
                 event_type = data.get('event_type')
+                log_trace('events', f'dispatch event_type={event_type}', {'raw': event_data})
 
                 if event_type == EVENT_PARTICIPANT_JOIN:
                     if self._participant_event_callback:
@@ -1409,6 +2048,9 @@ class Client(_ClientBase):
                 elif event_type == EVENT_MEDIA_CONNECTION_INTERRUPTED:
                     if self._media_interrupted_callback:
                         self._media_interrupted_callback(data.get('timestamp', 0))
+
+                else:
+                    log_trace('events', f'event_type={event_type} has no typed handler (use on_event_ex for raw events)')
 
             except Exception as e:
                 log_error('client', f'Failed to parse event: {e}')
@@ -1589,8 +2231,10 @@ class Client(_ClientBase):
             log_error("client", f"Error releasing RTMS resources: {e}")
             traceback.print_exc()
             return False
+        finally:
+            _drain_native_logs()
 
-    def on_webhook_event(self, callback=None, port=None, path=None):
+    def on_webhook_event(self, callback=None, port=None, path=None, secret=None, verify=None):
         """
         Register a webhook event handler.
 
@@ -1604,6 +2248,9 @@ class Client(_ClientBase):
             callback (callable, optional): Function to call when a webhook is received
             port (int, optional): Port to listen on. Defaults to ZM_RTMS_PORT env var or 8080
             path (str, optional): URL path to listen on. Defaults to ZM_RTMS_PATH env var or '/'
+            secret (str, optional): Webhook Secret Token. Defaults to ZM_RTMS_WEBHOOK_SECRET.
+                When available, x-zm-signature is verified and url_validation answered.
+            verify (bool, optional): Verify signatures (default: True when a secret is available)
 
         Returns:
             callable: Decorator function if used as a decorator
@@ -1611,17 +2258,17 @@ class Client(_ClientBase):
         # If used as a decorator without arguments
         if callback is not None and callable(callback):
             # Start webhook server with provided callback
-            self._start_webhook_server(callback)
+            self._start_webhook_server(callback, port, path, secret, verify)
             return callback
 
         # If used as a decorator with arguments or as a method call
         def decorator(func):
-            self._start_webhook_server(func, port, path)
+            self._start_webhook_server(func, port, path, secret, verify)
             return func
 
         return decorator
 
-    def _start_webhook_server(self, callback, port=None, path=None):
+    def _start_webhook_server(self, callback, port=None, path=None, secret=None, verify=None):
         """
         Start the webhook server
 
@@ -1634,7 +2281,7 @@ class Client(_ClientBase):
             port = port or int(os.getenv('ZM_RTMS_PORT', '8080'))
             path = path or os.getenv('ZM_RTMS_PATH', '/')
 
-            self._webhook_server = WebhookServer(port, path)
+            self._webhook_server = WebhookServer(port, path, secret=secret, verify=verify)
 
         self._webhook_server.start(callback)
 
@@ -1676,7 +2323,7 @@ def initialize(ca_path=None):
         return False
 
 
-def onWebhookEvent(callback=None, port=None, path=None):
+def onWebhookEvent(callback=None, port=None, path=None, secret=None, verify=None):
     """
     Start a webhook server to receive events from Zoom.
 
@@ -1697,6 +2344,10 @@ def onWebhookEvent(callback=None, port=None, path=None):
         callback (callable, optional): Function to call when a webhook is received
         port (int, optional): Port to listen on. Defaults to ZM_RTMS_PORT env var or 8080
         path (str, optional): URL path to listen on. Defaults to ZM_RTMS_PATH env var or '/'
+        secret (str, optional): Webhook Secret Token. Defaults to ZM_RTMS_WEBHOOK_SECRET.
+            When available, x-zm-signature is verified (401 on failure) and Zoom's
+            endpoint.url_validation challenge is answered automatically.
+        verify (bool, optional): Verify signatures (default: True when a secret is available)
 
     Returns:
         callable: Decorator function if used as a decorator
@@ -1710,7 +2361,7 @@ def onWebhookEvent(callback=None, port=None, path=None):
     # If used as a decorator without arguments
     if callback is not None and callable(callback):
         if _webhook_server is None:
-            _webhook_server = WebhookServer(webhook_port, webhook_path)
+            _webhook_server = WebhookServer(webhook_port, webhook_path, secret=secret, verify=verify)
         _webhook_server.start(callback)
         return callback
 
@@ -1718,7 +2369,7 @@ def onWebhookEvent(callback=None, port=None, path=None):
     def decorator(func):
         global _webhook_server
         if _webhook_server is None:
-            _webhook_server = WebhookServer(webhook_port, webhook_path)
+            _webhook_server = WebhookServer(webhook_port, webhook_path, secret=secret, verify=verify)
         _webhook_server.start(func)
         return func
 
@@ -1865,6 +2516,15 @@ __all__ = [
     "EVENT_USER_END",
     "EVENT_USER_HOLD",
     "EVENT_USER_UNHOLD",
+    "EVENT_CHAT_GROUP_CREATE",
+    "EVENT_CHAT_GROUP_DELETE",
+    "EVENT_CHAT_GROUP_MEMBERS_ADD",
+    "EVENT_CHAT_GROUP_MEMBERS_DELETE",
+    "EVENT_CHAT_GROUP_MEMBER_STATUS_UPDATE",
+
+    # Platform / SDK capabilities
+    "SDK_FEATURES",
+    "SDK_PLATFORM",
 
     # Constants - Status Codes
     "RTMS_SDK_FAILURE",
@@ -1895,6 +2555,10 @@ __all__ = [
     "SessionState",
     "StreamState",
     "EventType",
+    "ZccVoiceEventType",
+    "EventCode",
+    "TransportProtocol",
+    "MessageFormat",
     "MessageType",
     "StopReason",
 
@@ -1908,6 +2572,13 @@ __all__ = [
     # Webhook functions
     "onWebhookEvent",
     "on_webhook_event",
+    "verify_webhook_signature",
+    "verifyWebhookSignature",
+    "webhook_validation_response",
+    "webhookValidationResponse",
+    "webhook_handler",
+    "webhook_handler_async",
+    "WebhookResult",
 
     # Event loop functions
     "run",
@@ -1915,6 +2586,7 @@ __all__ = [
     "stop",
 
     # Logging functions
+    "log_trace",
     "log_debug",
     "log_info",
     "log_warn",
