@@ -28,8 +28,8 @@ This project adheres to the Zoom Open Source Code of Conduct. By participating, 
 
 | Tool | Minimum Version | Recommended Version | Notes |
 |------|----------------|-------------------|--------|
-| **Node.js** | 20.3.0 | 24.x LTS | N-API v9 required |
-| **Python** | 3.10 | 3.13 | Type hints, performance |
+| **Node.js** | 22.0.0 | 26.x LTS | N-API v9 (prebuilt) / v10 (source builds need 22.14+) |
+| **Python** | 3.11 | 3.15 | Type hints, performance |
 | **CMake** | 3.25 | 3.28+ | Modern CMake features |
 | **Task** | 3.0 | 3.x latest | Build orchestration |
 | **Docker** | 20.0 | 28.5+ | For Linux builds (optional) |
@@ -64,19 +64,19 @@ task doctor
 ```
 
 This command checks:
-- ✓ Node.js version >= 20.3.0
-- ✓ Python version >= 3.10
+- ✓ Node.js version >= 22.0.0
+- ✓ Python version >= 3.11
 - ✓ CMake version >= 3.25
 - ✓ Docker version >= 20.0 (if installed)
 - ✓ Zoom RTMS SDK files present
 
 **Example output:**
 ```
-✓ node 24.11.1 (recommended)
-✓ python 3.13.0 (recommended)
-⚠ cmake 3.25.1 (works, but 3.28+ recommended)
+✓ node 26.13.1 (recommended)
+✓ python 3.15.2 (recommended)
+⚠ cmake 3.25.1 (works, but 3.28 recommended)
 ✓ docker 28.5.2 (recommended)
-✓ Zoom RTMS SDK found (darwin-arm64)
+✓ Zoom RTMS SDK found (darwin-arm64; headers: lib/darwin-arm64/include; legacy API)
 
 ✓ All requirements met!
 ```
@@ -134,8 +134,15 @@ task build:linux              # Build all bindings for Linux (via Docker)
 # Testing
 task test:js                  # Run Node.js tests
 task test:py                  # Run Python tests
+task test:cpp                 # C++ core tests (mock SDK; SANITIZE=ON for ASan/UBSan)
+task test:cpp:linux           # C++ core tests in Linux Docker (linux-x64 SDK headers)
 task test:local               # Run all tests locally
 task test:linux               # Run all tests in Linux Docker
+
+# Live checks against a real meeting (need .env credentials + webhook tunnel)
+task test:live:js             # Metadata sanity for all media types (exit 1 on garbage)
+task test:live:py             # Python mirror
+task test:live:js:linux       # ...against the Linux (2026-11) SDK in Docker
 
 # Manual/Interactive testing
 task manual:js                # Interactive Node.js test
@@ -245,7 +252,7 @@ Ensure that:
 ### Python
 
 - Follow PEP 8 style guide
-- Support Python 3.10+ (minimum version)
+- Support Python 3.11+ (minimum version)
 - Use type annotations where appropriate (PEP 484)
 - Add docstrings to all public functions/classes
 
