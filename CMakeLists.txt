@@ -305,12 +305,16 @@ if(DEFINED CMAKE_JS_VERSION)
   endif()
 
     
-  add_custom_command(
-    TARGET ${PROJECT_NAME} POST_BUILD
+  # TypeScript is compiled by its own always-run target. As a POST_BUILD step
+  # of the native target it only ran when rtms.node relinked, so TS-only
+  # changes (index.ts / rtms.d.ts) silently kept a stale build/Release/index.js.
+  add_custom_target(${PROJECT_NAME}_tsc ALL
     COMMAND tsc --outDir ${RTMS_OUTPUT_DIR}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     COMMENT "Compiling TypeScript files"
+    VERBATIM
   )
+  add_dependencies(${PROJECT_NAME}_tsc ${PROJECT_NAME})
 
 # ===== Python binding target =====
 elseif(DEFINED SKBUILD_PROJECT_NAME)

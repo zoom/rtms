@@ -48,6 +48,9 @@ tasks:
       - lib/include/**/*.h
       - CMakeLists.txt
       - package.json
+      - index.ts
+      - rtms.d.ts
+      - tsconfig.json
     generates:
       - build/{{.BUILD_TYPE}}/rtms.node
       - build/{{.BUILD_TYPE}}/index.js
