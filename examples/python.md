@@ -152,7 +152,7 @@ With built-in verification, each rejected request logs one warning that names th
 
 For more detail, set `ZM_RTMS_DEBUG_SIGNATURES=true`. Each failure then logs:
 
-- the received and computed signatures
+- the first 12 hex characters of the received and computed signatures (`received`, `computed_prefix`, plus `prefixes_match`), never the full HMAC
 - the timestamp, the current time and the clock skew
 - the body length and the first and last 100 characters of the body
 - the secret's length and a fingerprint (`sha256(secret)[:8]`); the secret itself is never logged

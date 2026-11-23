@@ -164,7 +164,7 @@ The built-in handlers (`onWebhookEvent`, `createWebhookHandler`) log one warning
 ZM_RTMS_DEBUG_SIGNATURES=true
 ```
 
-The warning then includes the received and computed signatures, the timestamp, the current time and skew, the body length, the first and last 100 body characters, and the secret's length plus the first 8 hex characters of its SHA-256 fingerprint. The secret itself is never logged. To check that you configured the right secret, compare the fingerprint with `printf %s "$ZM_RTMS_WEBHOOK_SECRET" | sha256sum | cut -c1-8` (on macOS use `shasum -a 256` instead of `sha256sum`).
+The warning then includes the first 12 hex characters of the received and computed signatures (`received`, `computedPrefix`, plus `prefixesMatch`; a full computed HMAC would be a valid signature for the logged body), the timestamp, the current time and skew, the body length, the first and last 100 body characters, and the secret's length plus the first 8 hex characters of its SHA-256 fingerprint. The secret itself is never logged. To check that you configured the right secret, compare the fingerprint with `printf %s "$ZM_RTMS_WEBHOOK_SECRET" | sha256sum | cut -c1-8` (on macOS use `shasum -a 256` instead of `sha256sum`).
 
 Common causes: using the OAuth Client Secret instead of the Secret Token, middleware that re-serializes the body, and clock skew of more than 300 seconds.
 
