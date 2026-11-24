@@ -80,7 +80,7 @@ and installs it per platform:
 
 Headers are per-platform because Linux and macOS can ship **different SDK
 releases whose headers are not ABI-compatible** (v1.2: Linux uses the
-2026-11-05 drop, macOS stays on `macos-1.0.4`). CMake refuses to build if the
+2026-11-05 drop published as `linux-1.0.6`, macOS stays on `macos-1.0.4`). CMake refuses to build if the
 headers and library come from different releases. These files are .gitignored.
 
 #### SDK pinning
@@ -89,7 +89,7 @@ The pinned releases live in `package.json`:
 
 ```json
 "rtmsSdk": {
-  "linux":  { "release": "linux-1.0.4", "sha256": "<asset sha256>" },
+  "linux":  { "release": "linux-1.0.6", "sha256": "<asset sha256>" },
   "darwin": { "release": "macos-1.0.4", "sha256": "<asset sha256>" }
 }
 ```

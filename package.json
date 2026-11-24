@@ -40,8 +40,8 @@
   },
   "rtmsSdk": {
     "linux": {
-      "release": "linux-1.0.4",
-      "sha256": "483fce8f154adb856d3853b97e4074d4a0b26cd9775a9e906f0aa1f2f4476b8d"
+      "release": "linux-1.0.6",
+      "sha256": "377069d34e150777565924f0233691748dfada1d2f5e88954b72979115911a30"
     },
     "darwin": {
       "release": "macos-1.0.4",

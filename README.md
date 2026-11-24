@@ -31,7 +31,7 @@ See [examples/](examples/) for complete guides and code samples.
 
 | Platform | Zoom RTMS SDK | Notes |
 |----------|---------------|-------|
-| linux-x64 | 2026-11 | All 1.2 features |
+| linux-x64 | linux-1.0.6 (2026-11-05) | All 1.2 features |
 | darwin-arm64 | macos-1.0.4 | No SRT, protobuf, meeting chat, or ZCC `channelId` |
 
 On macOS, `setTransportProtocol(SRT)` and `setMessageFormat(PROTOBUF)` throw `"... is not supported by the RTMS SDK on this platform (darwin-arm64)"`. The chat callback never fires, and `metadata.channelId` is `""`. Application-layer encryption works on both platforms. Check support at runtime:

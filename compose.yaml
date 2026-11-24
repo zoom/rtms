@@ -37,6 +37,8 @@ services:
       context: .
       args:
         TARGET: all  # Install all dependencies
+    environment:
+      - GITHUB_TOKEN  # optional: avoids GitHub API rate limits in check-deps.js
     # Default command: run bash (for interactive use)
     # Override with: docker compose run build task <command>
     command: /bin/bash
