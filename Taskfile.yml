@@ -312,29 +312,6 @@ tasks:
         fi
       - python3 test.py
 
-  test:live:js:
-    desc: "Live metadata sanity check against a real meeting (Node.js, local SDK). Exits 1 on garbage metadata"
-    deps: [build:js]
-    cmds:
-      - node --env-file=.env tests/live/metadata-sanity.js
-
-  test:live:js:linux:
-    desc: "Live metadata sanity check against a real meeting (Node.js, Linux Docker / 2026-11 SDK)"
-    cmds:
-      - docker compose run --rm -it --service-ports test-js sh -c "task build:js && node --env-file=.env tests/live/metadata-sanity.js"
-
-  test:live:py:
-    desc: "Live metadata sanity check against a real meeting (Python, local SDK). Exits 1 on garbage metadata"
-    deps: [build:py]
-    cmds:
-      - .venv/bin/pip install --force-reinstall --find-links=dist/py rtms --quiet
-      - .venv/bin/python tests/live/metadata_sanity.py
-
-  test:live:py:linux:
-    desc: "Live metadata sanity check against a real meeting (Python, Linux Docker / 2026-11 SDK)"
-    cmds:
-      - docker compose run --rm -it --service-ports test-py sh -c "task build:py && task repair:py && pip install --force-reinstall dist/py/*manylinux*.whl && python3 tests/live/metadata_sanity.py"
-
   manual:js:linux:
     desc: "Run interactive Node.js manual test in Linux Docker"
     cmds:

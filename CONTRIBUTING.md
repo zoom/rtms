@@ -139,11 +139,6 @@ task test:cpp:linux           # C++ core tests in Linux Docker (linux-x64 SDK he
 task test:local               # Run all tests locally
 task test:linux               # Run all tests in Linux Docker
 
-# Live checks against a real meeting (need .env credentials + webhook tunnel)
-task test:live:js             # Metadata sanity for all media types (exit 1 on garbage)
-task test:live:py             # Python mirror
-task test:live:js:linux       # ...against the Linux (2026-11) SDK in Docker
-
 # Manual/Interactive testing
 task manual:js                # Interactive Node.js test
 task manual:py                # Interactive Python test
