@@ -120,7 +120,11 @@ public:
         // setOnAudioData/Video/etc. with empty lambdas without triggering
         // configure() on an already-dead session (avoids 4 spurious warnings).
         client_->markClosed();
-        stopCallbacks();
+        try {
+            stopCallbacks();
+        } catch (const std::exception&) {
+            // Clearing callbacks must never prevent the SDK handle from being freed.
+        }
         client_->release();
         client_.reset();  // prevent subsequent poll() from calling into released SDK
     }

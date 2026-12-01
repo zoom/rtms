@@ -729,6 +729,24 @@ TEST_CASE("subscribeEvent after join confirm fires sdk immediately", "[client][e
     CHECK(g_mock_state.last_subscribed_events[0] == 7);
 }
 
+TEST_CASE("clearing callbacks during teardown does not subscribe or throw", "[client][events]") {
+    // PyClient::release() calls markClosed() then swaps in empty callbacks.
+    // setOnUserUpdate/setOnParticipantVideo auto-subscribe; after the SDK has
+    // ended the session that subscribe fails and used to abort release().
+    R _;
+    Client c;
+    c.join("u", "s", "sig", "url");
+    mock_trigger_join_confirm(0);
+    g_mock_state.subscribe_calls = 0;
+    g_mock_state.subscribe_result = RTMS_SDK_FAILURE;   // session already gone
+
+    c.markClosed();
+    CHECK_NOTHROW(c.setOnUserUpdate([](int, const Participant&) {}));
+    CHECK_NOTHROW(c.setOnParticipantVideo([](const std::vector<int>&, bool) {}));
+    CHECK(g_mock_state.subscribe_calls == 0);
+    CHECK_NOTHROW(c.release());
+}
+
 TEST_CASE("setOnUserUpdate auto-subscribes to participant events", "[client][events]") {
     R _;
     Client c;

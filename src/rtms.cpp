@@ -1090,6 +1090,14 @@ void Client::subscribeEvent(const std::vector<int>& events) {
 
     std::unique_lock<mutex> lock(mutex_);
 
+    // Tearing down (release() is clearing callbacks): the auto-subscriptions in
+    // setOnUserUpdate/setOnParticipantVideo must not reach an SDK session that
+    // may already be gone, or release() fails before freeing the handle.
+    if (closing_) {
+        RTMS_LOG(Trace, "events", log_stream_id_, "subscribe " << joinInts(events) << " skipped: client is closing");
+        return;
+    }
+
     // If not yet joined, queue the subscriptions for later
     if (!join_confirmed_) {
         for (int event : events) {
@@ -1347,6 +1355,7 @@ void Client::poll() {
 void Client::markClosed() {
     lock_guard<mutex> lock(mutex_);
     sdk_opened_ = false;
+    closing_ = true;
 }
 
 void Client::release() {
