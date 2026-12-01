@@ -521,6 +521,52 @@ class TestParamValidation:
 
 
 # ============================================================================
+# join() honours ca / is_verify_cert / agent (parity with Node join options)
+# ============================================================================
+
+class TestJoinInitOptions:
+    PARAMS = {'meeting_uuid': 'm-uuid', 'rtms_stream_id': 's-id',
+              'server_urls': 'wss://rtms.zoom.us', 'signature': 'sig', 'timeout': -1}
+
+    def _run(self, monkeypatch, extra):
+        Native = rtms.Client.__bases__[0]
+        monkeypatch.setattr(rtms.Client, '_sdk_initialized', False)
+        client = rtms.Client()
+        client._pending_join_params = dict(self.PARAMS, **extra)
+        with patch.object(Native, 'initialize') as init, \
+             patch.object(Native, 'alloc', return_value=None), \
+             patch.object(Native, 'join', return_value=None):
+            client._do_alloc_and_join()
+        return init
+
+    def test_options_forwarded(self, monkeypatch, tmp_path):
+        ca = tmp_path / 'ca.pem'
+        ca.write_text('dummy')
+        init = self._run(monkeypatch, {'ca': str(ca), 'is_verify_cert': 0, 'agent': 'my-agent'})
+        init.assert_called_once_with(str(ca), 0, 'my-agent')
+
+    def test_kwargs_merged_over_payload_dict(self, monkeypatch, tmp_path):
+        Native = rtms.Client.__bases__[0]
+        monkeypatch.setattr(rtms.Client, '_sdk_initialized', False)
+        ca = tmp_path / 'ca.pem'
+        ca.write_text('dummy')
+        client = rtms.Client()
+        client._assigned_loop = rtms.EventLoop()      # keep join() from starting a thread
+        client.join(dict(self.PARAMS), ca=str(ca), is_verify_cert=0, agent='my-agent')
+        with patch.object(Native, 'initialize') as init, \
+             patch.object(Native, 'alloc', return_value=None), \
+             patch.object(Native, 'join', return_value=None) as join:
+            client._do_alloc_and_join()
+        init.assert_called_once_with(str(ca), 0, 'my-agent')
+        join.assert_called_once_with('m-uuid', 's-id', 'sig', 'wss://rtms.zoom.us', -1)
+
+    def test_defaults_unchanged(self, monkeypatch):
+        monkeypatch.delenv('ZM_RTMS_CA', raising=False)
+        init = self._run(monkeypatch, {})
+        init.assert_called_once_with(rtms.find_ca_certificate(), 1, 'python-rtms')
+
+
+# ============================================================================
 # leave() releases the C SDK handle on the EventLoop thread that allocated it
 # ============================================================================
 

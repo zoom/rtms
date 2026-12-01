@@ -1572,11 +1572,16 @@ class Client(_ClientBase):
             server_urls (str): Server URLs (comma-separated)
             signature (str, optional): Authentication signature. If not provided, will be generated
             timeout (int, optional): Timeout in milliseconds. Defaults to -1 (no timeout).
-            ca (str, optional): CA certificate path. Defaults to system CA files.
+            ca (str, optional): CA certificate path. Defaults to ZM_RTMS_CA, then system CA files.
+                Like is_verify_cert and agent, only applies to the join that initializes the SDK.
             client (str, optional): Client ID. If empty, uses ZM_RTMS_CLIENT env var.
             secret (str, optional): Client secret. If empty, uses ZM_RTMS_SECRET env var.
             poll_interval (int, optional): Polling interval in milliseconds. Defaults to 10.
-            **kwargs: Additional arguments passed to join
+            **kwargs: Additional arguments, e.g. is_verify_cert (int, default 1) and
+                agent (str, default "python-rtms"), matching the Node binding's join options.
+
+        When the first argument is a webhook payload dict, keyword arguments
+        passed alongside it are merged over the dict's values.
 
         Returns:
             bool: True if joined successfully, False otherwise
@@ -1600,7 +1605,17 @@ class Client(_ClientBase):
         if kwargs:
             params.update(kwargs)
         if isinstance(meeting_uuid, dict):
-            params = dict(meeting_uuid)
+            # join(payload['payload'], ca=..., is_verify_cert=0, ...): keyword
+            # arguments that were actually passed take precedence over the dict.
+            merged = dict(meeting_uuid)
+            explicit = {k: v for k, v in params.items()
+                        if k != 'meeting_uuid' and v is not None}
+            if timeout == -1:
+                explicit.pop('timeout', None)
+            if poll_interval == 10:
+                explicit.pop('poll_interval', None)
+            merged.update(explicit)
+            params = merged
 
         # Store params for the loop thread to consume
         self._pending_join_params = params
@@ -1652,6 +1667,9 @@ class Client(_ClientBase):
             client_id     = params.get('client', os.getenv('ZM_RTMS_CLIENT'))
             secret        = params.get('secret', os.getenv('ZM_RTMS_SECRET'))
             poll_interval = params.get('poll_interval', 10)
+            ca            = params.get('ca')
+            is_verify_cert = params.get('is_verify_cert')
+            agent         = params.get('agent')
 
             instance_id = meeting_uuid or webinar_uuid or session_id or engagement_id
             if not instance_id:
@@ -1679,13 +1697,17 @@ class Client(_ClientBase):
             # simultaneously, but the actual C call only happens on the first client's thread.
             with _sdk_init_lock:
                 if not Client._sdk_initialized:
-                    ca_path = find_ca_certificate()
-                    log_debug("client", f"Initializing SDK with CA: {ca_path}")
+                    # Same precedence as the Node binding: join(ca=...) > ZM_RTMS_CA > system bundle.
+                    # The SDK is initialized once per process, so these only apply to the first join.
+                    ca_path = find_ca_certificate(ca)
+                    verify = 1 if is_verify_cert is None else int(is_verify_cert)
+                    user_agent = agent if agent else "python-rtms"
+                    log_debug("client", f"Initializing SDK with CA: {ca_path} (verify={verify})")
                     try:
-                        _ClientBase.initialize(ca_path, 1, "python-rtms")
+                        _ClientBase.initialize(ca_path, verify, user_agent)
                     except Exception:
                         log_debug("client", "Trying SDK initialization with empty CA path")
-                        _ClientBase.initialize("", 1, "python-rtms")
+                        _ClientBase.initialize("", verify, user_agent)
                     Client._sdk_initialized = True
                     log_debug("client", "SDK initialized successfully")
 
