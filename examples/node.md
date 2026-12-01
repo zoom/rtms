@@ -89,7 +89,7 @@ rtms.onWebhookEvent(({ event, payload }) => {
 | `toleranceSeconds` | `300` | Replay window for `x-zm-request-timestamp` (`0` disables the check) |
 | `maxBodySize` | `1048576` (1 MiB) | Larger bodies get `413` |
 
-Without a secret, behaviour is unchanged from v1.1: requests are not verified and the SDK logs a single `Webhook signature verification is DISABLED…` warning. Verification will be enforced by default in 2.0.
+Without a secret, behaviour is unchanged from v1.1: requests are not verified and the SDK logs a single `Webhook signature verification is DISABLED…` warning.
 
 The raw callback form `(payload, req, res)` works the same way. The signature has already been checked when your callback runs, and you write the response:
 

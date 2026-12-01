@@ -34,7 +34,7 @@ Both quick starts use the built-in webhook server. Set `ZM_RTMS_WEBHOOK_SECRET` 
 - answers Zoom's `endpoint.url_validation` challenge for you, so your handler never sees it
 - answers GET/HEAD on the webhook path with `200` for load-balancer and Kubernetes health checks
 
-Without a secret, requests aren't verified and a warning is logged. Verification will be enforced by default in 2.0.
+Without a secret, requests aren't verified and a warning is logged.
 
 ### Node.js - Webhook Integration
 

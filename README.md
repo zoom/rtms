@@ -157,7 +157,7 @@ ZM_RTMS_LOG_FORMAT=progressive    # progressive or json
 ZM_RTMS_LOG_ENABLED=true          # true or false
 ```
 
-When `ZM_RTMS_WEBHOOK_SECRET` is set, the built-in webhook server verifies every request's `x-zm-signature` before calling your handler. Forged or stale requests get a 401, and Zoom's `endpoint.url_validation` challenge is answered for you. Without it, requests aren't verified and a warning is logged. Verification will be enforced by default in 2.0.
+When `ZM_RTMS_WEBHOOK_SECRET` is set, the built-in webhook server verifies every request's `x-zm-signature` before calling your handler. Forged or stale requests get a 401, and Zoom's `endpoint.url_validation` challenge is answered for you. Without it, requests aren't verified and a warning is logged.
 
 ### Node.js
 

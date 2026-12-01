@@ -80,7 +80,7 @@ def handle_webhook(payload):
     ...
 ```
 
-If no secret is configured, the server behaves as in v1.1 (no verification) and logs one warning: `Webhook signature verification is DISABLED…`. Verification will be on by default in 2.0.
+If no secret is configured, the server behaves as in v1.1 (no verification) and logs one warning: `Webhook signature verification is DISABLED…`.
 
 ### Manual verification in a raw callback
 
