@@ -1537,11 +1537,25 @@ class Client extends nativeRtms.Client {
    * It automatically handles initialization, signature generation,
    * and starts background polling for events.
    * 
-   * @param options Object containing join parameters
+   * Accepts either a JoinParams object or the positional form declared in
+   * rtms.d.ts: join(meetingUuid, rtmsStreamId, signature, serverUrls, timeout?).
+   *
+   * @param options Object containing join parameters (or the meeting UUID)
    * @returns true if the join operation succeeds
-
    */
-  join(options: JoinParams): boolean {
+  join(options: JoinParams): boolean;
+  join(meetingUuid: string, rtmsStreamId: string, signature: string, serverUrls: string, timeout?: number): boolean;
+  join(optionsOrUuid: JoinParams | string, rtmsStreamId?: string, signature?: string,
+       serverUrls?: string, timeout?: number): boolean {
+    const options: JoinParams = typeof optionsOrUuid === 'string'
+      ? {
+          meeting_uuid: optionsOrUuid,
+          rtms_stream_id: rtmsStreamId as string,
+          server_urls: serverUrls as string,
+          signature,
+          ...(timeout !== undefined ? { timeout } : {}),
+        }
+      : optionsOrUuid;
     let ret = false;
     const caPath = options.ca || process.env['ZM_RTMS_CA'];
     const isVerifyCert = options.is_verify_cert !== undefined ? options.is_verify_cert : 1;

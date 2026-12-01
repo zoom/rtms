@@ -204,6 +204,20 @@ describe('v1.2 features — real built module', () => {
       `);
       expect(r).toMatch(/rtms_stream_id must be a non-empty string/);
     });
+
+    test('positional join() declared in rtms.d.ts maps to the options form', () => {
+      const r = evalModule(`
+        const c = new rtms.Client();
+        c.release();   // native join then fails fast without touching the network
+        const errs = [];
+        try { c.join('meeting-uuid', 'stream-id', 'sig', 'wss://x.zoom.us', 1000); } catch (e) { errs.push(e.message); }
+        try { c.join('meeting-uuid', '', 'sig', 'wss://x.zoom.us'); } catch (e) { errs.push(e.message); }
+        out(errs);
+      `);
+      // Got past argument mapping and validation to the native call
+      expect(r[0]).toMatch(/client has been released/);
+      expect(r[1]).toMatch(/rtms_stream_id must be a non-empty string/);
+    });
   });
 
   // --------------------------------------------------------------------------
