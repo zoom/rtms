@@ -11,12 +11,14 @@ verification / hardening (#113 #114 #117 #118 #120, ZOOM-1487312).
 import json
 import logging
 import socket
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 import pytest
+from unittest.mock import patch
 import rtms
 
 VECTORS = json.loads((Path(__file__).resolve().parents[1] / 'fixtures' / 'webhook_vectors.json').read_text(encoding='utf-8'))
@@ -516,3 +518,149 @@ class TestParamValidation:
         v.dataOpt = rtms.DataOption.VIDEO_SINGLE_INDIVIDUAL_STREAM
         c.set_video_params(v)
         c.set_deskshare_params(rtms.DeskshareParams())
+
+
+# ============================================================================
+# leave() releases the C SDK handle on the EventLoop thread that allocated it
+# ============================================================================
+
+class TestLeaveReleasesOnLoopThread:
+    @pytest.fixture
+    def native(self, monkeypatch):
+        """Mock the native SDK calls, recording the thread each one runs on."""
+        import contextlib
+        Native = rtms.Client.__bases__[0]
+        monkeypatch.setattr(rtms.Client, '_sdk_initialized', True)   # never init the real SDK
+        calls = {'alloc': [], 'release': [], 'poll_hook': None, 'join_hook': None}
+
+        def poll(*_):
+            if calls['poll_hook']:
+                calls['poll_hook']()
+
+        def join(*_):
+            if calls['join_hook']:
+                calls['join_hook']()
+
+        loops = []
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(Native, 'alloc', side_effect=lambda *a: calls['alloc'].append(threading.get_ident())))
+            stack.enter_context(patch.object(Native, 'join', side_effect=join))
+            stack.enter_context(patch.object(Native, 'poll', side_effect=poll))
+            stack.enter_context(patch.object(Native, 'release', side_effect=lambda *a: calls['release'].append(threading.get_ident())))
+
+            def start():
+                loop = rtms.EventLoop(poll_interval=0.005, name='rtms-test-loop').start()
+                loops.append(loop)
+                return loop
+            calls['start'] = start
+            yield calls
+            for loop in loops:          # stop loop threads before the patches go away
+                loop.stop()
+                loop.join(timeout=2)
+                assert not loop._thread.is_alive()
+
+    @staticmethod
+    def _join(loop, wait_active=True):
+        client = rtms.Client()
+        loop.add(client)
+        client.join(meeting_uuid='m-uuid', rtms_stream_id='s-id',
+                    server_urls='wss://rtms.zoom.us', signature='sig')
+        if wait_active:
+            assert _wait(lambda: loop._owns(client) == 'active' and client._running)
+        return client
+
+    def test_leave_from_foreign_thread(self, native):
+        loop = native['start']()
+        client = self._join(loop)
+        assert client.leave() is True
+        assert native['release'] == [loop._thread.ident]
+        assert native['alloc'] == [loop._thread.ident]
+        assert threading.get_ident() != loop._thread.ident
+
+    def test_session_ended_by_sdk_is_released_on_loop(self, native):
+        loop = native['start']()
+        client = self._join(loop)
+        client._running = False            # what the on_leave hook does
+        assert _wait(lambda: native['release'])
+        assert native['release'] == [loop._thread.ident]
+        assert client.leave() is True       # later leave() is a no-op
+        assert len(native['release']) == 1
+
+    def test_leave_before_loop_runs_never_allocates(self, native):
+        loop = rtms.EventLoop(poll_interval=0.005)
+        client = self._join(loop, wait_active=False)
+        assert client.leave() is True
+        loop._drain_pending()
+        assert native['alloc'] == []
+
+    def test_leave_during_inflight_join_is_honoured_on_loop_thread(self, native):
+        in_join, proceed = threading.Event(), threading.Event()
+
+        def slow_join():
+            in_join.set()
+            proceed.wait(2)
+        native['join_hook'] = slow_join
+        loop = native['start']()
+        client = self._join(loop, wait_active=False)
+        assert in_join.wait(2)
+        result = {}
+        t = threading.Thread(target=lambda: result.setdefault('ok', client.leave()))
+        t.start()
+        time.sleep(0.05)
+        assert native['release'] == []      # leave() waits for the loop instead of releasing here
+        proceed.set()
+        t.join(3)
+        assert result.get('ok') is True
+        assert native['release'] == [loop._thread.ident]
+        assert client._running is False and loop._owns(client) == ''
+
+    def test_leave_from_callback_on_loop_thread_defers_release(self, native):
+        loop = native['start']()
+        client = self._join(loop)
+        returned = []
+
+        def leave_inside_poll():
+            native['poll_hook'] = None
+            returned.append(client.leave())
+            returned.append(list(native['release']))   # nothing released inside poll()
+        native['poll_hook'] = leave_inside_poll
+        assert _wait(lambda: native['release'])
+        assert returned == [True, []]
+        assert native['release'] == [loop._thread.ident]
+
+    def test_slow_loop_defers_release_after_timeout(self, native, monkeypatch):
+        monkeypatch.setattr(rtms.Client, '_LEAVE_RELEASE_TIMEOUT', 0.05)
+        busy, unblock = threading.Event(), threading.Event()
+
+        def slow_poll():
+            busy.set()
+            unblock.wait(2)
+        loop = native['start']()
+        client = self._join(loop)
+        native['poll_hook'] = slow_poll
+        assert busy.wait(2)
+        assert client.leave() is False       # timed out, but did not release on this thread
+        assert native['release'] == []
+        native['poll_hook'] = None
+        unblock.set()
+        assert _wait(lambda: native['release'])
+        assert native['release'] == [loop._thread.ident]
+
+    def test_failed_join_releases_on_loop_thread(self, native):
+        def boom():
+            raise RuntimeError('join failed')
+        native['join_hook'] = boom
+        loop = native['start']()
+        client = self._join(loop, wait_active=False)
+        assert _wait(lambda: native['release'])
+        assert native['release'] == [loop._thread.ident]
+        assert loop._owns(client) == ''
+
+
+def _wait(predicate, timeout=2.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return bool(predicate())

@@ -104,10 +104,18 @@ public:
     }
 
     void release() {
-        if (!client_) return;
         // Hold poll_mutex_ for the entire release sequence so that any in-flight
-        // poll() completes before we tear down the C SDK handle.
-        std::lock_guard<std::mutex> lk(poll_mutex_);
+        // poll() completes before we tear down the C SDK handle. Acquire it with
+        // the GIL released: a callback running inside poll() holds poll_mutex_
+        // and needs the GIL, so blocking on the mutex while holding the GIL
+        // would deadlock the interpreter. client_ is checked under the lock so
+        // concurrent release() calls are safe no-ops.
+        std::unique_lock<std::mutex> lk(poll_mutex_, std::defer_lock);
+        {
+            py::gil_scoped_release nogil;
+            lk.lock();
+        }
+        if (!client_) return;
         // markClosed() sets sdk_opened_=false so that stopCallbacks() calls
         // setOnAudioData/Video/etc. with empty lambdas without triggering
         // configure() on an already-dead session (avoids 4 spurious warnings).

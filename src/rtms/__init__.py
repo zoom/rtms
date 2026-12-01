@@ -1120,6 +1120,8 @@ class EventLoop:
         self._running = False
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._thread_ident: Optional[int] = None   # OS thread currently driving the loop
+        self._joining: Optional['Client'] = None     # client whose alloc/join is in flight
 
     @property
     def client_count(self) -> int:
@@ -1148,13 +1150,30 @@ class EventLoop:
             self._pending.clear()
 
         for client in pending:
+            # While alloc/join runs the client is in neither list; _joining lets
+            # a concurrent leave() see that this loop owns it (see _request_release).
+            with self._pending_lock:
+                self._joining = client
             try:
                 client._do_alloc_and_join()
-                with self._clients_lock:
-                    self._clients.append(client)
             except Exception as e:
+                with self._pending_lock:
+                    self._joining = None
                 log_error('eventloop', f'Failed to alloc/join client: {e}')
                 traceback.print_exc()
+                # alloc() may have succeeded; free the handle on this thread
+                client._running = False
+                client._release_native()
+                continue
+            with self._pending_lock:
+                self._joining = None
+                left = client._release_requested     # leave() ran during alloc/join
+                if not left:
+                    with self._clients_lock:
+                        self._clients.append(client)
+            if left:
+                client._running = False
+                client._release_native()
 
     def _poll_all(self) -> None:
         """Poll all active clients. Removes clients that have left."""
@@ -1173,9 +1192,13 @@ class EventLoop:
                 to_remove.append(client)
 
         if to_remove:
-            with self._clients_lock:
-                for c in to_remove:
-                    self._clients.discard(c) if hasattr(self._clients, 'discard') else None
+            # Release dropped clients here, on the thread that allocated them
+            # (C SDK requirement), after their poll() has returned. This covers
+            # leave() called from any thread and sessions ended by the SDK
+            # (on_leave). Release before un-listing so a concurrent leave()
+            # still sees the client as owned and waits instead of releasing it.
+            for c in to_remove:
+                c._release_native()
             with self._clients_lock:
                 self._clients = [c for c in self._clients if c not in to_remove]
 
@@ -1194,6 +1217,7 @@ class EventLoop:
         """
         self._running = True
         self._stop_event.clear()
+        self._thread_ident = threading.get_ident()
         log_info('eventloop', f'Starting event loop{" (" + self._name + ")" if self._name else ""} '
                               f'(poll_interval={self._poll_interval}s)')
         try:
@@ -1209,6 +1233,7 @@ class EventLoop:
             pass
         finally:
             self._running = False
+            self._release_pending_requests()
             log_debug('eventloop', 'Event loop stopped')
 
     async def run_async(self, stop_on_empty: bool = False) -> None:
@@ -1232,6 +1257,7 @@ class EventLoop:
         """
         self._running = True
         self._stop_event.clear()
+        self._thread_ident = threading.get_ident()
         log_info('eventloop', f'Starting async event loop{" (" + self._name + ")" if self._name else ""} '
                               f'(poll_interval={self._poll_interval}s)')
         try:
@@ -1247,7 +1273,51 @@ class EventLoop:
             log_info('eventloop', 'Async event loop cancelled')
         finally:
             self._running = False
+            self._release_pending_requests()
             log_debug('eventloop', 'Async event loop stopped')
+
+    def _release_pending_requests(self) -> None:
+        """On loop exit, release clients whose leave() is waiting for this thread."""
+        with self._pending_lock, self._clients_lock:
+            # From here on a late leave() releases on its own thread instead of
+            # waiting for a loop that will never poll again.
+            self._thread_ident = None
+            waiting = [c for c in self._clients if c._release_requested]
+            self._clients = [c for c in self._clients if not c._release_requested]
+        for c in waiting:
+            c._release_native()
+
+    def _owns(self, client: 'Client') -> str:
+        """Return 'pending', 'active' or '' for a client's state on this loop."""
+        with self._pending_lock:
+            if client in self._pending:
+                return 'pending'
+            if client is self._joining:
+                return 'active'
+        with self._clients_lock:
+            if client in self._clients:
+                return 'active'
+        return ''
+
+    def _request_release(self, client: 'Client') -> bool:
+        """Atomically hand a client's release to this loop's thread.
+
+        Returns True if the loop is running and owns the client (alloc/join in
+        flight or polling); the loop then releases it on its own thread.
+        """
+        with self._pending_lock, self._clients_lock:
+            owned = self._thread_ident is not None and (
+                client is self._joining or client in self._clients)
+            if owned:
+                client._release_requested = True
+            return owned
+
+    def _remove_pending(self, client: 'Client') -> bool:
+        with self._pending_lock:
+            if client in self._pending:
+                self._pending.remove(client)
+                return True
+        return False
 
     def start(self) -> 'EventLoop':
         """
@@ -1448,6 +1518,10 @@ class Client(_ClientBase):
         self._assigned_loop: Optional['EventLoop'] = None
         # Pending join params — stored until the loop's thread calls _do_alloc_and_join()
         self._pending_join_params: Optional[dict] = None
+        # leave() from a foreign thread hands release() to the owning loop's thread
+        self._release_requested = False
+        self._released_event = threading.Event()
+        self._release_ok = False
 
         # Individual video subscription callbacks
         self._participant_video_callback = None
@@ -1624,7 +1698,8 @@ class Client(_ClientBase):
             # join() on the same thread as alloc() — C SDK constraint satisfied
             super().join(instance_id, rtms_stream_id, signature, server_urls, timeout)
 
-            self._running = True
+            if not self._release_requested:     # leave() may have run mid-join
+                self._running = True
             log_info("client", "Successfully joined")
 
         except Exception as e:
@@ -2180,17 +2255,33 @@ class Client(_ClientBase):
     # camelCase legacy alias
     onEventEx = on_event_ex
 
+    # How long leave() waits for the owning EventLoop to release the handle
+    _LEAVE_RELEASE_TIMEOUT = 5.0
+
     def leave(self):
         """
         Leave the RTMS session.
 
         Signals the owning EventLoop to stop polling this client and releases
-        the C SDK handle. Safe to call from any thread.
+        the C SDK handle. Safe to call from any thread: the C SDK requires
+        release() on the thread that called alloc()/join(), so when leave() is
+        called from another thread (e.g. a webhook handler) the release is
+        performed by the EventLoop's thread and leave() waits for it.
 
         Returns:
             bool: True if left successfully
         """
         log_info("client", "Leaving RTMS session")
+
+        # Decide who releases the handle BEFORE we stop polling, so the loop
+        # cannot drop the client in between without knowing a release is wanted.
+        # (A client still pending never ran alloc(), so releasing it here is a no-op.)
+        loop = self._assigned_loop
+        defer_to_loop = False
+        on_loop_thread = False
+        if loop is not None and not loop._remove_pending(self) and loop._request_release(self):
+            defer_to_loop = True
+            on_loop_thread = loop._thread_ident == threading.get_ident()
 
         # Signal the EventLoop to stop polling this client
         self._running = False
@@ -2204,16 +2295,42 @@ class Client(_ClientBase):
             self._webhook_server.stop()
             self._webhook_server = None
 
+        if defer_to_loop:
+            if on_loop_thread:
+                # Called from a callback on the loop thread, i.e. inside poll():
+                # releasing here would re-enter the SDK while it is dispatching.
+                # The loop releases the client as soon as the current poll() returns.
+                return True
+            if self._released_event.wait(self._LEAVE_RELEASE_TIMEOUT):
+                return self._release_ok
+            if loop._thread_ident is not None:
+                # The loop is still busy (e.g. a slow inline callback). Releasing
+                # from this thread would break the SDK's thread affinity, so leave
+                # it to the loop, which releases the client once poll() returns.
+                log_warn("client", f"EventLoop did not release the client within "
+                                   f"{self._LEAVE_RELEASE_TIMEOUT:g}s; it will be released "
+                                   f"on the loop thread once the current poll() returns")
+                return False
+            # The loop exited without servicing the request: release here.
+
+        return self._release_native()
+
+    def _release_native(self) -> bool:
+        """Release the C SDK handle once. Runs on the owning loop's thread when possible."""
+        if self._released_event.is_set():
+            return self._release_ok
         try:
             # Release RTMS resources
             super().release()
-            return True
+            self._release_ok = True
         except Exception as e:
             log_error("client", f"Error releasing RTMS resources: {e}")
             traceback.print_exc()
-            return False
+            self._release_ok = False
         finally:
+            self._released_event.set()
             _drain_native_logs()
+        return self._release_ok
 
     def on_webhook_event(self, callback=None, port=None, path=None, secret=None, verify=None):
         """
