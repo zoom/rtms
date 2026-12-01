@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.2.0] - Unreleased
 
-1.2 is non-breaking: every new feature is opt-in, and existing 1.1 code keeps working. Two defaults change (see **Changed**), and Python 3.10 is no longer supported (see **Removed**).
+1.2 is non-breaking: every new feature is opt-in, and existing 1.1 code keeps working. Two defaults change, and Python parameter validation now actually runs (see **Changed**). Python 3.10 is no longer supported (see **Removed**).
 
 ### Platform Notes
 
@@ -84,6 +84,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Event subscriptions**: Subscriptions made before `join()` are queued and sent on join confirm. A rejected flush is now logged at WARN and recorded in `getFailedSubscriptions()`; previously it was dropped silently. Negative event ids log a WARN and are still sent. Node.js `subscribeEvent()` with a non-number element throws `TypeError` (`"Event types must be numbers (got undefined at index 0) ..."`)
 - **Node.js `release()`**: Stops polling first and is idempotent. `poll()` after release is a no-op, and `join()` after release throws `"client has been released (create a new Client)"`. Polling stops automatically when the SDK reports leave, after your `onLeave` callback ([#103](https://github.com/zoom/rtms/issues/103), [#131](https://github.com/zoom/rtms/issues/131))
 - **Python leave handling**: `on_leave` is chained with an internal hook, and `EventLoop` stops polling a client once the SDK reports leave
+- **Python `set_audio_params` / `set_video_params` / `set_deskshare_params` validate enum fields**: In 1.1 the Python-side checks never ran (pybind objects have no `__dict__`), so invalid values went straight to the SDK. They now check `contentType`, `codec`, `sampleRate`, `channel`, `resolution` and `dataOpt` exactly as Node.js does, with the same messages, and raise `ValueError` for values that aren't `rtms.*` constants. This includes audio `dataOpt` values on video (and vice versa), video `contentType=RAW_AUDIO`, and deskshare `resolution=0`. Code that passes valid constants is unaffected. `DeskshareParams.data_opt` is accepted but ignored, because deskshare has no data option
 - **Build**: SDK headers are per platform (`lib/<platform>/include`). SDK releases are pinned in `package.json` `"rtmsSdk"` with SHA-256 verification, and CMake refuses mismatched headers and library
 - **Supported versions**: Node.js 22, 24, and 26 (26 is the recommended Active LTS; 22.0–22.13 load the N-API v9 prebuild). Python 3.11–3.15, with wheels `cp311`–`cp315` ([#132](https://github.com/zoom/rtms/issues/132))
 
@@ -107,6 +108,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Node.js crashes on a second session / after release**: Fixed with null guards and an idempotent `release()` ([#103](https://github.com/zoom/rtms/issues/103))
 - **Node.js thread-safe function leaks**
 - **`rtms.d.ts`**: Corrected the `DeskshareDataCallback` type
+- **Node.js positional `join()`**: `join(meetingUuid, rtmsStreamId, signature, serverUrls, timeout?)`, declared in `rtms.d.ts` since 1.0, is now implemented; it previously threw `"Either meeting_uuid…"` at runtime
+- **Python `leave()` thread affinity**: The C SDK handle is now released on the `EventLoop` thread that allocated it, even when `leave()` is called from another thread such as a webhook handler or a callback. `leave()` from another thread waits up to 5 s for the loop; called from a callback on the loop thread, it returns at once and the loop releases the client after the current poll. A `leave()` that arrives while `join()` is still in progress is honoured instead of being lost, and clients whose session the SDK ends are released instead of leaked
+- **Python `join()` ignored `ca`, `is_verify_cert` and `agent`**: They are now passed to SDK initialization as in Node.js (they apply to the first join, which initializes the SDK). Keyword arguments passed alongside a webhook payload dict, e.g. `client.join(payload, ca='/corp/ca.pem')`, are merged over the dict instead of being dropped
+- **Python type stubs**: Added `TranscriptParams`, `subscribe_video`, `on_participant_video`, `on_video_subscribed`, `alloc` and `is_allocated`
 - **Python webhook signature example**: Now signs the canonical JSON body ([#113](https://github.com/zoom/rtms/issues/113), PR #129 by SAY-5)
 
 ### Security

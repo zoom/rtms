@@ -420,7 +420,7 @@ params.fps        = 5
 client.set_deskshare_params(params)
 ```
 
-Uses the same `codec`, `resolution`, `fps`, and `data_opt` fields as video.
+Uses the same `codec`, `resolution`, and `fps` fields as video. `data_opt` is accepted for symmetry with `VideoParams` but ignored, because deskshare has no data option.
 
 ### Transcript Language
 

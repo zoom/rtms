@@ -373,7 +373,7 @@ client.setDeskshareParams({
 });
 ```
 
-Uses the same `codec`, `resolution`, `fps`, and `dataOpt` fields as video.
+Uses the same `codec`, `resolution`, and `fps` fields as video. Deskshare has no `dataOpt`; any value you pass is ignored.
 
 ## HTTP Proxy
 
