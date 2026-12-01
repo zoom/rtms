@@ -1121,6 +1121,7 @@ class EventLoop:
         self._thread: Optional[threading.Thread] = None
         self._thread_ident: Optional[int] = None   # OS thread currently driving the loop
         self._joining: Optional['Client'] = None     # client whose alloc/join is in flight
+        self._aio_loop: Optional[asyncio.AbstractEventLoop] = None  # set while run_async() drives this loop
 
     @property
     def client_count(self) -> int:
@@ -1257,6 +1258,7 @@ class EventLoop:
         self._running = True
         self._stop_event.clear()
         self._thread_ident = threading.get_ident()
+        self._aio_loop = asyncio.get_running_loop()
         log_info('eventloop', f'Starting async event loop{" (" + self._name + ")" if self._name else ""} '
                               f'(poll_interval={self._poll_interval}s)')
         try:
@@ -1273,6 +1275,7 @@ class EventLoop:
         finally:
             self._running = False
             self._release_pending_requests()
+            self._aio_loop = None
             log_debug('eventloop', 'Async event loop stopped')
 
     def _release_pending_requests(self) -> None:
@@ -1764,6 +1767,16 @@ class Client(_ClientBase):
     # Callback Dispatch
     # ========================================================================
 
+    def _dispatch_loop(self):
+        """The asyncio loop to schedule coroutine callbacks on, if any."""
+        try:
+            return asyncio.get_running_loop()        # callback fired on the asyncio thread
+        except RuntimeError:
+            pass
+        loop = self._assigned_loop
+        aio = getattr(loop, '_aio_loop', None) if loop is not None else None
+        return aio if aio is not None and aio.is_running() else None
+
     def _wrap_callback(self, callback):
         """Wrap a callback for executor or asyncio dispatch.
 
@@ -1784,6 +1797,13 @@ class Client(_ClientBase):
 
             def async_wrapper(*args):
                 _loop = self._loop
+                if not (_loop and _loop.is_running()):
+                    # Registered without a running loop (e.g. from the webhook
+                    # thread while rtms.run_async() is active): use the asyncio
+                    # loop that is driving this client's EventLoop.
+                    _loop = self._dispatch_loop()
+                    if _loop is not None:
+                        self._loop = _loop
                 if _loop and _loop.is_running():
                     asyncio.run_coroutine_threadsafe(callback(*args), _loop)
                 else:
@@ -1795,9 +1815,7 @@ class Client(_ClientBase):
                         if not warned:
                             warned.append(True)
                             log_warn('client', f'Dropping async callback {getattr(callback, "__name__", callback)!r}: '
-                                     f'no running event loop was captured when it was registered ({e}). '
-                                     'Register coroutine callbacks from code running on your asyncio loop '
-                                     '(e.g. inside an async handler) when using rtms.run_async().')
+                                     f'no asyncio event loop is available to run it ({e}).')
             return async_wrapper
         executor = self._executor or _run_executor
         if executor is not None:

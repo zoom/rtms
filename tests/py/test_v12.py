@@ -8,6 +8,7 @@ native log forwarding (ZSEE-210961), logging backends, and webhook
 verification / hardening (#113 #114 #117 #118 #120, ZOOM-1487312).
 """
 
+import asyncio
 import json
 import logging
 import socket
@@ -332,24 +333,28 @@ class TestFrameworkAgnosticHandler:
         assert result.status == 200 and 'encryptedToken' not in result.body
         assert events == ['endpoint.url_validation']   # v1.1 behaviour: callback decides
 
-    def test_async_callback_without_loop_warns_once(self):
+    def test_async_callback_inside_running_loop_is_scheduled_not_dropped(self):
         records = []
         rtms.configure_logger({'level': 'warn', 'sink': records.append})
         c = rtms.Client()
+        ran = []
 
         async def cb(*args):
-            pass
+            ran.append(args[0])
 
-        wrapped = c._wrap_callback(cb)
+        wrapped = c._wrap_callback(cb)          # registered with no running loop
 
         async def call_inside_running_loop():
-            wrapped(b'', 0, 0, None)   # asyncio.run() inside a running loop -> RuntimeError
-            wrapped(b'', 0, 0, None)
+            wrapped(b'a', 1, 0, None)
+            wrapped(b'b', 1, 0, None)
+            for _ in range(50):
+                if len(ran) == 2:
+                    break
+                await asyncio.sleep(0.01)
 
-        import asyncio
         asyncio.run(call_inside_running_loop())
-        drops = [r for r in records if 'Dropping async callback' in r['message']]
-        assert len(drops) == 1
+        assert ran == [b'a', b'b']
+        assert not [r for r in records if 'Dropping async callback' in r['message']]
 
     def test_bad_payloads(self):
         handler = rtms.webhook_handler(lambda p: None, verify=False)
@@ -710,3 +715,62 @@ def _wait(predicate, timeout=2.0):
             return True
         time.sleep(0.005)
     return bool(predicate())
+
+
+# ============================================================================
+# async callbacks registered without a running loop (e.g. from the webhook
+# thread under rtms.run_async()) are scheduled on the loop at dispatch time
+# ============================================================================
+
+class TestAsyncCallbackDispatch:
+    @staticmethod
+    def _register_off_loop(client, fn):
+        box = {}
+        t = threading.Thread(target=lambda: box.setdefault('w', client._wrap_callback(fn)))
+        t.start()
+        t.join()
+        return box['w']
+
+    def test_fired_on_asyncio_thread_runs(self):
+        client = rtms.Client()
+        got = []
+
+        async def on_transcript(data, size, ts, md):
+            got.append((data, threading.current_thread().name))
+        wrapper = self._register_off_loop(client, on_transcript)
+
+        async def main():
+            wrapper(b'hello', 5, 0, None)       # as poll() would, from inside run_async
+            for _ in range(50):
+                if got:
+                    break
+                await asyncio.sleep(0.01)
+        asyncio.run(main())
+        assert got and got[0][0] == b'hello'
+
+    def test_fired_from_loop_thread_uses_run_async_loop(self):
+        loop = rtms.EventLoop(poll_interval=0.005)
+        client = rtms.Client()
+        client._assigned_loop = loop
+        got, ready = [], threading.Event()
+
+        async def on_audio(data, size, ts, md):
+            got.append(asyncio.get_running_loop())
+        wrapper = self._register_off_loop(client, on_audio)
+        aio = asyncio.new_event_loop()
+
+        async def drive():
+            task = asyncio.ensure_future(loop.run_async())
+            ready.set()
+            while not got:
+                await asyncio.sleep(0.01)
+            loop.stop()
+            await task
+        t = threading.Thread(target=lambda: aio.run_until_complete(drive()))
+        t.start()
+        assert ready.wait(2)
+        assert _wait(lambda: loop._aio_loop is not None)
+        wrapper(b'x', 1, 0, None)               # from a thread with no asyncio loop
+        t.join(3)
+        aio.close()
+        assert got == [aio]
