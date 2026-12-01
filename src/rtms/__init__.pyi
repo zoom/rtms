@@ -249,6 +249,52 @@ class DeskshareParams:
     @fps.setter
     def fps(self, value: int) -> None: ...
 
+    @property
+    def data_opt(self) -> int:
+        """Accepted for symmetry with VideoParams but not sent to the SDK:
+        deskshare has no data option, so setting it has no effect."""
+        ...
+    @data_opt.setter
+    def data_opt(self, value: int) -> None: ...
+
+class TranscriptParams:
+    """Transcript streaming parameters (see Client.set_transcript_params)"""
+    def __init__(self) -> None: ...
+
+    @property
+    def content_type(self) -> int:
+        """Defaults to TEXT (5), the only value the server uses for transcripts.
+        Python-only: the Node binding always sends TEXT."""
+        ...
+    @content_type.setter
+    def content_type(self, value: int) -> None: ...
+    @property
+    def contentType(self) -> int: ...
+    @contentType.setter
+    def contentType(self, value: int) -> None: ...
+
+    @property
+    def src_language(self) -> int:
+        """Source language (TranscriptLanguage); -1 (NONE) lets the server auto-detect."""
+        ...
+    @src_language.setter
+    def src_language(self, value: int) -> None: ...
+    @property
+    def srcLanguage(self) -> int: ...
+    @srcLanguage.setter
+    def srcLanguage(self, value: int) -> None: ...
+
+    @property
+    def enable_lid(self) -> bool:
+        """Enable language identification (default True)."""
+        ...
+    @enable_lid.setter
+    def enable_lid(self, value: bool) -> None: ...
+    @property
+    def enableLid(self) -> bool: ...
+    @enableLid.setter
+    def enableLid(self, value: bool) -> None: ...
+
 # ============================================================================
 # Callback Types
 # ============================================================================
@@ -416,6 +462,34 @@ class Client:
     def release(self) -> None:
         """Release client resources"""
         ...
+
+    def alloc(self) -> None:
+        """Allocate the C SDK handle. Called by the owning EventLoop's thread;
+        applications normally never call it directly."""
+        ...
+
+    def is_allocated(self) -> bool:
+        """True once alloc() has created the C SDK handle."""
+        ...
+
+    def subscribe_video(self, user_id: int, subscribe: bool) -> None:
+        """Subscribe to (or unsubscribe from) one participant's video.
+
+        Use with VideoParams.dataOpt = DataOption.VIDEO_SINGLE_INDIVIDUAL_STREAM.
+        The result arrives via on_video_subscribed().
+        """
+        ...
+    def subscribeVideo(self, user_id: int, subscribe: bool) -> None: ...
+
+    def on_participant_video(self, callback: Callable[[List[int], bool], None]) -> None:
+        """Register a callback for participant video on/off: (user_ids, is_on)."""
+        ...
+    def onParticipantVideo(self, callback: Callable[[List[int], bool], None]) -> None: ...
+
+    def on_video_subscribed(self, callback: Callable[[int, int, str], None]) -> None:
+        """Register a callback for subscribe_video() results: (user_id, status, error)."""
+        ...
+    def onVideoSubscribed(self, callback: Callable[[int, int, str], None]) -> None: ...
 
     def leave(self) -> bool:
         """Leave the RTMS session"""
