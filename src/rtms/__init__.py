@@ -622,8 +622,7 @@ def _process_webhook(raw_body: bytes, headers: Mapping, secret: Optional[str], v
 
 def _warn_unverified_webhooks() -> None:
     log_warn('webhook', 'Webhook signature verification is DISABLED: anyone who can reach this endpoint can send '
-                        'forged events. Set ZM_RTMS_WEBHOOK_SECRET to your Zoom app Secret Token '
-                        '(verification is enforced by default in 2.0).')
+                        'forged events. Set ZM_RTMS_WEBHOOK_SECRET to your Zoom app Secret Token.')
 
 
 def _resolve_verify(secret: Optional[str], verify: Optional[bool]) -> bool:
