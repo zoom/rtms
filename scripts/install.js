@@ -67,10 +67,10 @@ function extractFrameworks(buildDir) {
   for (const archive of frameworkArchives) {
     const archivePath = join(buildDir, archive);
     try {
-      tar.extract({
+      // tar 8 removed the `sync` option in favour of extractSync()
+      tar.extractSync({
         file: archivePath,
-        cwd: buildDir,
-        sync: true
+        cwd: buildDir
       });
       // Remove the archive after extraction to save space
       unlinkSync(archivePath);
