@@ -55,11 +55,11 @@
     "lib/include/.gitkeep",
     "lib/linux-x64/.gitkeep",
     "rtms.d.ts",
-    "scripts",
+    "scripts/install.js",
+    "scripts/check-deps.js",
     "src/{node,rtms,rtms_log}.cpp",
     "src/rtms.h",
     "src/rtms_log.h",
-    "tests",
     "tsconfig.json"
   ],
   "repository": {

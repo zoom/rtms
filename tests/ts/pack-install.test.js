@@ -211,6 +211,15 @@ describe('npm pack → install → load integration', () => {
         'package/src/rtms.h'
       ])
     );
+
+    // Tests, live checks and maintainer tooling must never ship to SDK users
+    const internal = files.filter(f =>
+      f.startsWith('package/tests/') ||
+      f.startsWith('package/e2e/') ||
+      f.includes('__pycache__') ||
+      /^package\/scripts\/(?!install\.js$|check-deps\.js$)/.test(f)
+    );
+    expect(internal).toEqual([]);
   });
 
   test('native module loads after install from tarball', () => {
