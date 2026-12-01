@@ -979,6 +979,32 @@ class WebhookServer:
             log_error("webhook", f"Error shutting down webhook server: {e}")
 
 # Parameter validation functions
+#
+# The enum-membership checks mirror validateAudioParams / validateVideoParams /
+# validateDeskshareParams in index.ts (same order, same messages, first failure
+# raises). Zero-field, OPUS/48 kHz, frameSize and codec/fps errors come from the
+# C++ validate() in src/rtms.cpp, so both bindings show identical text for those.
+
+_AUDIO_DATA_OPTIONS = frozenset({
+    DataOption.UNDEFINED, DataOption.AUDIO_MIXED_STREAM, DataOption.AUDIO_MULTI_STREAMS,
+})
+_VIDEO_DATA_OPTIONS = frozenset({
+    DataOption.UNDEFINED, DataOption.VIDEO_SINGLE_ACTIVE_STREAM,
+    DataOption.VIDEO_SINGLE_INDIVIDUAL_STREAM, DataOption.VIDEO_MIXED_GALLERY_VIEW,
+})
+
+
+def _is_params_object(params):
+    # pybind11 parameter objects have no __dict__, so check for the fields instead.
+    return params is not None and hasattr(params, 'codec')
+
+
+def _check_member(params, field, valid, message):
+    value = getattr(params, field, None)
+    if value is not None and value not in valid:
+        raise ValueError(message.format(value=value))
+
+
 def _validate_audio_params(params):
     """
     Validate audio parameters and provide helpful error messages
@@ -986,161 +1012,66 @@ def _validate_audio_params(params):
     Note: AudioParams now has sensible defaults, so users can omit setAudioParams()
     or change individual values without setting all fields.
     """
-    if not hasattr(params, '__dict__'):
-        return  # Not a parameter object
+    if not _is_params_object(params):
+        return  # Not a parameter object; the native setter raises TypeError
 
-    errors = []
+    _check_member(params, 'contentType', set(AudioContentType),
+                  "Invalid audio contentType: {value}. "
+                  "Use rtms.AudioContentType constants (e.g., rtms.AudioContentType.RAW_AUDIO)")
+    _check_member(params, 'codec', set(AudioCodec),
+                  "Invalid audio codec: {value}. "
+                  "Use rtms.AudioCodec constants (e.g., rtms.AudioCodec.OPUS)")
+    _check_member(params, 'sampleRate', set(AudioSampleRate),
+                  "Invalid audio sampleRate: {value}. "
+                  "Use rtms.AudioSampleRate constants (e.g., rtms.AudioSampleRate.SR_48K)")
+    _check_member(params, 'channel', set(AudioChannel),
+                  "Invalid audio channel: {value}. "
+                  "Use rtms.AudioChannel constants (e.g., rtms.AudioChannel.STEREO)")
+    _check_member(params, 'dataOpt', _AUDIO_DATA_OPTIONS,
+                  "Invalid audio dataOpt: {value}. "
+                  "Use rtms.AudioDataOption constants (e.g., rtms.AudioDataOption.AUDIO_MIXED_STREAM)")
 
-    # Check required fields are set (non-zero)
-    if hasattr(params, 'contentType') and params.contentType == 0:
-        errors.append(
-            "AudioParams: contentType must be set (e.g., rtms.AudioContentType.RAW_AUDIO)"
-        )
+    # Numeric ranges: warn only, like the Node binding
+    duration = getattr(params, 'duration', None)
+    frame_size = getattr(params, 'frameSize', None)
+    if duration is not None and (duration < 0 or duration > 10000):
+        log_warn("validation", f"Audio duration {duration}ms is outside typical range (0-10000ms)")
+    if frame_size is not None and (frame_size < 0 or frame_size > 100000):
+        log_warn("validation", f"Audio frameSize {frame_size} is outside typical range (0-100000)")
 
-    if hasattr(params, 'codec') and params.codec == 0:
-        errors.append(
-            "AudioParams: codec must be set (e.g., rtms.AudioCodec.OPUS)"
-        )
 
-    if hasattr(params, 'channel') and params.channel == 0:
-        errors.append(
-            "AudioParams: channel must be set (e.g., rtms.AudioChannel.STEREO)"
-        )
+def _validate_visual_params(params, kind, check_data_opt):
+    if not _is_params_object(params):
+        return
 
-    if hasattr(params, 'dataOpt') and params.dataOpt == 0:
-        errors.append(
-            "AudioParams: dataOpt must be set (e.g., rtms.AudioDataOption.AUDIO_MULTI_STREAMS)"
-        )
+    _check_member(params, 'contentType', set(VideoContentType),
+                  f"Invalid {kind} contentType: {{value}}. "
+                  "Use rtms.VideoContentType constants (e.g., rtms.VideoContentType.RAW_VIDEO)")
+    _check_member(params, 'codec', set(VideoCodec),
+                  f"Invalid {kind} codec: {{value}}. "
+                  "Use rtms.VideoCodec constants (e.g., rtms.VideoCodec.H264)")
+    _check_member(params, 'resolution', set(VideoResolution),
+                  f"Invalid {kind} resolution: {{value}}. "
+                  "Use rtms.VideoResolution constants (e.g., rtms.VideoResolution.HD)")
+    if check_data_opt:
+        _check_member(params, 'dataOpt', _VIDEO_DATA_OPTIONS,
+                      f"Invalid {kind} dataOpt: {{value}}. "
+                      "Use rtms.VideoDataOption constants (e.g., rtms.VideoDataOption.VIDEO_SINGLE_ACTIVE_STREAM)")
 
-    # Check codec
-    if hasattr(params, 'codec') and params.codec is not None:
-        valid_codecs = [v for k, v in AudioCodec.__dict__.items() if not k.startswith('_')]
-        if params.codec not in valid_codecs:
-            errors.append(
-                f"Invalid audio codec: {params.codec}. "
-                f"Use rtms.AudioCodec constants (e.g., rtms.AudioCodec.OPUS)"
-            )
-
-    # Check sample rate
-    if hasattr(params, 'sampleRate') and params.sampleRate is not None:
-        valid_rates = [v for k, v in AudioSampleRate.__dict__.items() if not k.startswith('_')]
-        if params.sampleRate not in valid_rates:
-            errors.append(
-                f"Invalid audio sampleRate: {params.sampleRate}. "
-                f"Use rtms.AudioSampleRate constants (e.g., rtms.AudioSampleRate.SR_48K)"
-            )
-
-    # Check channel
-    if hasattr(params, 'channel') and params.channel is not None:
-        valid_channels = [v for k, v in AudioChannel.__dict__.items() if not k.startswith('_')]
-        if params.channel not in valid_channels:
-            errors.append(
-                f"Invalid audio channel: {params.channel}. "
-                f"Use rtms.AudioChannel constants (e.g., rtms.AudioChannel.STEREO)"
-            )
-
-    # Check content type
-    if hasattr(params, 'contentType') and params.contentType is not None:
-        valid_types = [v for k, v in AudioContentType.__dict__.items() if not k.startswith('_')]
-        if params.contentType not in valid_types:
-            errors.append(
-                f"Invalid audio contentType: {params.contentType}. "
-                f"Use rtms.AudioContentType constants (e.g., rtms.AudioContentType.RAW_AUDIO)"
-            )
-
-    # Check data option
-    if hasattr(params, 'dataOpt') and params.dataOpt is not None:
-        valid_opts = [v for k, v in DataOption.__dict__.items() if not k.startswith('_')]
-        if params.dataOpt not in valid_opts:
-            errors.append(
-                f"Invalid audio dataOpt: {params.dataOpt}. "
-                f"Use rtms.DataOption constants (e.g., rtms.DataOption.AUDIO_MULTI_STREAMS)"
-            )
-
-    # Validate codec-specific requirements
-    if hasattr(params, 'codec') and params.codec == AudioCodec.OPUS:
-        if hasattr(params, 'sampleRate') and params.sampleRate != AudioSampleRate.SR_48K:
-            errors.append(
-                f"AudioParams: OPUS codec requires 48kHz sample rate (rtms.AudioSampleRate.SR_48K). "
-                f"Current value: {params.sampleRate}"
-            )
-
-    # Validate frame size matches sample rate and duration
-    if hasattr(params, 'duration') and hasattr(params, 'frameSize'):
-        if params.duration > 0 and params.frameSize > 0:
-            # Calculate expected frame size based on sample rate
-            sample_rate_map = {
-                AudioSampleRate.SR_8K: 8000,
-                AudioSampleRate.SR_16K: 16000,
-                AudioSampleRate.SR_32K: 32000,
-                AudioSampleRate.SR_48K: 48000,
-            }
-
-            if hasattr(params, 'sampleRate') and params.sampleRate in sample_rate_map:
-                sample_rate_hz = sample_rate_map[params.sampleRate]
-                expected_frame_size = sample_rate_hz * params.duration // 1000
-
-                if params.frameSize != expected_frame_size:
-                    errors.append(
-                        f"AudioParams: frameSize ({params.frameSize}) does not match sampleRate and duration "
-                        f"(expected {expected_frame_size} for {params.duration}ms)"
-                    )
-
-    if errors:
-        raise ValueError("\n".join(errors))
+    fps = getattr(params, 'fps', None)
+    if fps is not None and (fps < 1 or fps > 120):
+        log_warn("validation", f"{kind.capitalize()} fps {fps} is outside typical range (1-120)")
 
 
 def _validate_video_params(params):
     """Validate video parameters and provide helpful error messages"""
-    if not hasattr(params, '__dict__'):
-        return
-
-    errors = []
-
-    # Check codec
-    if hasattr(params, 'codec') and params.codec is not None:
-        valid_codecs = [v for k, v in VideoCodec.__dict__.items() if not k.startswith('_')]
-        if params.codec not in valid_codecs:
-            errors.append(
-                f"Invalid video codec: {params.codec}. "
-                f"Use rtms.VideoCodec constants (e.g., rtms.VideoCodec.H264)"
-            )
-
-    # Check resolution
-    if hasattr(params, 'resolution') and params.resolution is not None:
-        valid_resolutions = [v for k, v in VideoResolution.__dict__.items() if not k.startswith('_')]
-        if params.resolution not in valid_resolutions:
-            errors.append(
-                f"Invalid video resolution: {params.resolution}. "
-                f"Use rtms.VideoResolution constants (e.g., rtms.VideoResolution.HD)"
-            )
-
-    # Check content type
-    if hasattr(params, 'contentType') and params.contentType is not None:
-        valid_types = [v for k, v in VideoContentType.__dict__.items() if not k.startswith('_')]
-        if params.contentType not in valid_types:
-            errors.append(
-                f"Invalid video contentType: {params.contentType}. "
-                f"Use rtms.VideoContentType constants (e.g., rtms.VideoContentType.RAW_VIDEO)"
-            )
-
-    # Check data option
-    if hasattr(params, 'dataOpt') and params.dataOpt is not None:
-        valid_opts = [v for k, v in DataOption.__dict__.items() if not k.startswith('_')]
-        if params.dataOpt not in valid_opts:
-            errors.append(
-                f"Invalid video dataOpt: {params.dataOpt}. "
-                f"Use rtms.DataOption constants (e.g., rtms.DataOption.VIDEO_SINGLE_ACTIVE_STREAM)"
-            )
-
-    if errors:
-        raise ValueError("\n".join(errors))
+    _validate_visual_params(params, "video", check_data_opt=True)
 
 
 def _validate_deskshare_params(params):
     """Validate deskshare parameters and provide helpful error messages"""
-    # Deskshare uses same parameter types as video
-    _validate_video_params(params)
+    # DeskshareParams.data_opt is not sent to the SDK (see rtms.cpp), so it is not checked.
+    _validate_visual_params(params, "deskshare", check_data_opt=False)
 
 
 # ============================================================================

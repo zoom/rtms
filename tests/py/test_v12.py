@@ -447,3 +447,72 @@ class TestWebhookServer:
         status, body = _request(port, 'POST', '/zoom', b'{"event":"meeting.rtms_started"}')
         assert status == 500 and b'secret internal detail' not in body
         assert _request(port, 'POST', '/zoom', b'[1]')[0] == 400
+
+
+# ============================================================================
+# Parameter validation parity with Node (pybind objects have no __dict__, so
+# the old guard made every check a no-op)
+# ============================================================================
+
+class TestParamValidation:
+    def _client(self):
+        return rtms.Client()
+
+    def test_invalid_audio_codec_rejected(self):
+        p = rtms.AudioParams()
+        p.codec = 99
+        with pytest.raises(ValueError, match='Invalid audio codec: 99'):
+            self._client().set_audio_params(p)
+
+    def test_video_data_option_rejected_for_audio(self):
+        p = rtms.AudioParams()
+        p.dataOpt = rtms.DataOption.VIDEO_SINGLE_ACTIVE_STREAM
+        with pytest.raises(ValueError, match='Invalid audio dataOpt'):
+            self._client().set_audio_params(p)
+
+    def test_audio_data_option_rejected_for_video(self):
+        p = rtms.VideoParams()
+        p.dataOpt = rtms.DataOption.AUDIO_MIXED_STREAM
+        with pytest.raises(ValueError, match='Invalid video dataOpt'):
+            self._client().set_video_params(p)
+
+    def test_invalid_video_resolution_rejected(self):
+        p = rtms.VideoParams()
+        p.resolution = 42
+        with pytest.raises(ValueError, match='Invalid video resolution: 42'):
+            self._client().set_video_params(p)
+
+    def test_deskshare_messages_name_deskshare(self):
+        p = rtms.DeskshareParams()
+        p.codec = 99
+        with pytest.raises(ValueError, match='Invalid deskshare codec: 99'):
+            self._client().set_deskshare_params(p)
+
+    def test_opus_requires_48k(self):
+        p = rtms.AudioParams()
+        p.codec = rtms.AudioCodec.OPUS
+        p.sampleRate = rtms.AudioSampleRate.SR_16K
+        with pytest.raises(ValueError, match='OPUS codec requires 48kHz'):
+            self._client().set_audio_params(p)
+
+    def test_first_failure_raised_like_node(self):
+        p = rtms.AudioParams()
+        p.codec = 99
+        p.sampleRate = 99
+        with pytest.raises(ValueError) as e:
+            self._client().set_audio_params(p)
+        assert str(e.value).startswith('Invalid audio codec: 99.') and 'sampleRate' not in str(e.value)
+
+    def test_valid_params_accepted(self):
+        c = self._client()
+        a = rtms.AudioParams()
+        a.codec = rtms.AudioCodec.L16
+        a.sampleRate = rtms.AudioSampleRate.SR_16K
+        a.dataOpt = rtms.DataOption.AUDIO_MIXED_STREAM
+        a.duration = 20
+        a.frameSize = 320
+        c.set_audio_params(a)
+        v = rtms.VideoParams()
+        v.dataOpt = rtms.DataOption.VIDEO_SINGLE_INDIVIDUAL_STREAM
+        c.set_video_params(v)
+        c.set_deskshare_params(rtms.DeskshareParams())

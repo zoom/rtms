@@ -179,16 +179,19 @@ public:
     // ========================================================================
 
     void setAudioParams(const AudioParams& params) {
+        params.validate();  // throw now (as Node does), not later on the loop thread at alloc()
         pending_audio_params_ = std::make_unique<AudioParams>(params);
         if (client_) client_->setAudioParams(params);
     }
 
     void setVideoParams(const VideoParams& params) {
+        params.validate();  // throw now (as Node does), not later on the loop thread at alloc()
         pending_video_params_ = std::make_unique<VideoParams>(params);
         if (client_) client_->setVideoParams(params);
     }
 
     void setDeskshareParams(const DeskshareParams& params) {
+        params.validate();  // throw now (as Node does), not later on the loop thread at alloc()
         pending_deskshare_params_ = std::make_unique<DeskshareParams>(params);
         if (client_) client_->setDeskshareParams(params);
     }
