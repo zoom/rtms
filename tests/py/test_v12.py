@@ -718,6 +718,43 @@ def _wait(predicate, timeout=2.0):
 
 
 # ============================================================================
+# A released client rejects further calls, as Node does, instead of silently
+# buffering them for an alloc() that never comes
+# ============================================================================
+
+class TestReleasedClientThrows:
+    RELEASED = 'client has been released'
+
+    @pytest.fixture
+    def released(self):
+        c = rtms._ClientBase()
+        c.alloc()
+        c.release()
+        return c
+
+    @pytest.mark.parametrize('call', [
+        lambda c: c.subscribe_event([rtms.EVENT_ACTIVE_SPEAKER_CHANGE]),
+        lambda c: c.unsubscribe_event([rtms.EVENT_ACTIVE_SPEAKER_CHANGE]),
+        lambda c: c.set_proxy('http', 'http://127.0.0.1:9'),
+        lambda c: c.set_transport_protocol(rtms.TransportProtocol.WEBSOCKET),
+        lambda c: c.subscribe_video(1, True),
+        lambda c: c.alloc(),
+    ])
+    def test_calls_after_release_throw(self, released, call):
+        with pytest.raises(Exception, match=self.RELEASED):
+            call(released)
+
+    def test_release_is_idempotent(self, released):
+        released.release()
+
+    def test_unallocated_client_still_buffers(self):
+        c = rtms._ClientBase()
+        c.subscribe_event([rtms.EVENT_ACTIVE_SPEAKER_CHANGE])
+        c.release()  # never allocated: nothing was released
+        c.subscribe_event([rtms.EVENT_ACTIVE_SPEAKER_CHANGE])
+
+
+# ============================================================================
 # async callbacks registered without a running loop (e.g. from the webhook
 # thread under rtms.run_async()) are scheduled on the loop at dispatch time
 # ============================================================================

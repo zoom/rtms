@@ -40,6 +40,7 @@ public:
     // that the caller can set up the client fully before calling alloc()+join().
     void alloc() {
         if (client_) return;  // idempotent
+        requireNotReleased("alloc");
         client_ = std::make_unique<Client>();
 
         // Replay buffered callbacks
@@ -89,6 +90,7 @@ public:
     void join(const std::string& uuid, const std::string& stream_id,
              const std::string& signature, const std::string& server_urls,
              int timeout = -1) {
+        requireNotReleased("join");
         if (!client_) throw std::runtime_error("alloc() must be called before join()");
         client_->join(uuid, stream_id, signature, server_urls, timeout);
     }
@@ -127,6 +129,7 @@ public:
         }
         client_->release();
         client_.reset();  // prevent subsequent poll() from calling into released SDK
+        released_ = true;  // later calls throw instead of buffering for an alloc() that never comes
     }
 
     std::string uuid() const {
@@ -167,6 +170,7 @@ public:
     // ========================================================================
 
     void setTransportProtocol(int protocol) {
+        requireNotReleased("setTransportProtocol");
         Client::validateTransportProtocol(protocol);
         Client::validateProxyCompatibility(protocol, pending_proxy_type_);
         if (client_) client_->setTransportProtocol(protocol);
@@ -174,12 +178,14 @@ public:
     }
 
     void setMessageFormat(int format) {
+        requireNotReleased("setMessageFormat");
         Client::validateMessageFormat(format);
         if (client_) client_->setMessageFormat(format);
         pending_message_format_ = format;
     }
 
     void setApplicationLayerEncryption(bool enable) {
+        requireNotReleased("setApplicationLayerEncryption");
         if (client_) client_->setApplicationLayerEncryption(enable);
         pending_ale_ = enable;
         pending_ale_set_ = true;
@@ -214,6 +220,7 @@ public:
     }
 
     void setProxy(const std::string& proxy_type, const std::string& proxy_url) {
+        requireNotReleased("setProxy");
         Client::validateProxyCompatibility(pending_transport_protocol_, proxy_type);
         pending_proxy_type_ = proxy_type;
         pending_proxy_url_ = proxy_url;
@@ -286,6 +293,7 @@ public:
     // ========================================================================
 
     void subscribeVideo(int user_id, bool subscribe) {
+        requireNotReleased("subscribeVideo");
         if (!client_) throw std::runtime_error("alloc() must be called before subscribeVideo()");
         client_->subscribeVideo(user_id, subscribe);
     }
@@ -305,6 +313,7 @@ public:
     // ========================================================================
 
     void subscribeEvent(const std::vector<int>& events) {
+        requireNotReleased("subscribeEvent");
         if (!client_) {
             // Buffer for replay in alloc() (deduplicated, order preserved)
             for (int event : events) {
@@ -319,6 +328,7 @@ public:
     }
 
     void unsubscribeEvent(const std::vector<int>& events) {
+        requireNotReleased("unsubscribeEvent");
         if (!client_) {
             for (int event : events) {
                 pending_subscriptions_.erase(
@@ -346,7 +356,16 @@ public:
     }
 
 private:
+    // Same error (code and text) as Client::requireSdk, which Node hits after release.
+    void requireNotReleased(const char* operation) const {
+        if (released_) {
+            throw Exception(RTMS_SDK_INVALID_STATUS,
+                            std::string(operation) + " failed: client has been released (create a new Client)");
+        }
+    }
+
     std::unique_ptr<Client> client_;
+    bool released_ = false;  // release() freed an allocated handle; this PyClient is done
     std::mutex poll_mutex_;  // guards poll() vs release() race
 
     // Python callback storage (buffered pre-alloc, registered post-alloc)
@@ -731,7 +750,11 @@ PYBIND11_MODULE(_rtms, m) {
         },
              "Initialize the RTMS SDK",
              py::arg("ca_path"), py::arg("is_verify_cert") = 1, py::arg("agent") = nullptr)
+        // Release the GIL: the SDK's uninit stops every thread it registered,
+        // including Python threads that used a client, and waits for each to
+        // acknowledge. Holding the GIL here blocks those threads forever.
         .def_static("uninitialize", &Client::uninitialize,
+             py::call_guard<py::gil_scoped_release>(),
              "Uninitialize the RTMS SDK")
         .def("alloc", &PyClient::alloc,
              "Allocate the C SDK handle. Must be called from the thread that will own this "
