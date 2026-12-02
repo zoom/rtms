@@ -54,8 +54,10 @@ Issues = "https://github.com/zoom/rtms/issues"
 # Include SDK libraries and README in source distributions
 sdist.include = [
     "lib/**/*",
-    "README.md",
+    "/README.md",
 ]
+# The live E2E probe is a maintainer tool, never part of a package
+sdist.exclude = ["e2e/"]
 
 # Platform-specific settings
 # scikit-build-core will automatically detect platform and set appropriate wheel tags

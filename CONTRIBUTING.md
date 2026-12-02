@@ -206,6 +206,15 @@ Ensure that:
 4. **Code is documented**: Update JSDoc/docstrings
 5. **Documentation builds**: `task docs:all` succeeds (if you changed APIs)
 
+### Automated live probe
+
+`e2e/` contains a live end-to-end probe that creates a real meeting, starts it in your
+Zoom desktop client, joins browser bots that send audio, video, chat and screen share, and
+checks what both bindings receive on macOS and Linux. It needs a Zoom account set up once
+(see [e2e/README.md](e2e/README.md)) and runs on a macOS host:
+`task e2e:setup`, `task e2e:preflight`, then `task e2e:smoke` or `task e2e`.
+It is a maintainer tool and is not part of the published packages.
+
 ## Pull Request Process
 
 1. **Create a branch** for your feature or bugfix:

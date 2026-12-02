@@ -18,6 +18,7 @@
     "@types/jest": "^30.0.0",
     "cmake-js": "^8.0.0",
     "jest": "^30.3.0",
+    "playwright": "1.65.2",
     "ts-jest": "^29.4.9",
     "typedoc": "^0.28.19",
     "typedoc-plugin-missing-exports": "^4.1.3",

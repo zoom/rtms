@@ -286,7 +286,7 @@ jobs:
       run: npx tsc
 
     - name: Run Node.js tests
-      run: npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts tests/ts/rtms.v12.test.ts
+      run: npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts tests/ts/rtms.v12.test.ts tests/ts/e2e-lib.test.js
 
   # Test Node.js SDK on macOS using pre-built prebuilds
   test-nodejs-macos:
@@ -325,7 +325,7 @@ jobs:
       run: npx tsc
 
     - name: Run Node.js tests
-      run: npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts tests/ts/rtms.v12.test.ts
+      run: npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts tests/ts/rtms.v12.test.ts tests/ts/e2e-lib.test.js
 
   # Integration test: npm pack → install → load (validates end-user install flow)
   test-nodejs-integration-macos:
