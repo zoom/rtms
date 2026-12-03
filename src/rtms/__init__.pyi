@@ -47,7 +47,7 @@ class AiTargetLanguage:
     def engine(self) -> str: ...
     @property
     def userIds(self) -> list[int]:
-        """Participant user ids this target applies to (2026-11 SDK; empty otherwise). Unsigned 32-bit."""
+        """Participant user ids this target applies to (empty when not provided). Unsigned 32-bit."""
         ...
     # snake_case aliases
     @property
@@ -69,7 +69,7 @@ class AiInterpreter:
     def sampleRate(self) -> int: ...
     @property
     def voiceCloneConsent(self) -> int:
-        """Voice-clone consent flag reported by the SDK (2026-11 SDK; 0 otherwise)"""
+        """Voice-clone consent flag (0 when not provided)"""
         ...
     @property
     def targets(self) -> list[AiTargetLanguage]: ...
@@ -91,7 +91,7 @@ class Metadata:
     def userId(self) -> int: ...
     @property
     def channelId(self) -> str:
-        """ZCC channel id (2026-11 SDK). ZCC audio/transcript carry no user id:
+        """ZCC channel id. ZCC audio/transcript carry no user id:
         attribute speech by channelId. "" when not provided or unsupported."""
         ...
     @property
@@ -263,8 +263,7 @@ class TranscriptParams:
 
     @property
     def content_type(self) -> int:
-        """Defaults to TEXT (5), the only value the server uses for transcripts.
-        Python-only: the Node binding always sends TEXT."""
+        """Content type (default TEXT, 5)."""
         ...
     @content_type.setter
     def content_type(self, value: int) -> None: ...
@@ -365,7 +364,10 @@ class EventLoop:
 
 class EventLoopPool:
     """
-    A pool of EventLoop threads for distributing clients across N SDK I/O threads.
+    A pool of EventLoops for distributing clients across N loops.
+
+    run() and run_async() drive every loop on one thread: the C SDK only works
+    on the thread that initialized it. Use executor= for parallel callbacks.
 
     Example::
 
@@ -398,7 +400,7 @@ class EventLoopPool:
         ...
 
     def run(self, stop_on_empty: bool = False) -> None:
-        """Run all loops. Starts N-1 as background threads, runs last on current thread."""
+        """Run all loops on the current thread (blocking)."""
         ...
 
     async def run_async(self, stop_on_empty: bool = False) -> None:
@@ -606,7 +608,7 @@ class Client:
         ...
 
     def enable_chat(self, enable: bool) -> None:
-        """Enable/disable meeting chat data (2026-11 SDK; see SDK_FEATURES['CHAT'])"""
+        """Enable/disable meeting chat data (see SDK_FEATURES['CHAT'])"""
         ...
     def enableChat(self, enable: bool) -> None:
         """Enable/disable meeting chat data (camelCase alias)"""
@@ -640,7 +642,12 @@ class Client:
         ...
 
     def on_user_update(self, callback: Callable[[int, Participant], None]) -> None:
-        """Register user update callback"""
+        """Register a participant join/leave callback, called once per participant.
+
+        Driven by the participant join and leave events, which are subscribed
+        automatically. ``op`` is USER_JOIN or USER_LEAVE. For the event timestamp
+        and batched participants, use on_participant_event.
+        """
         ...
     def onUserUpdate(self, callback: Callable[[int, Participant], None]) -> None:
         """Register user update callback (legacy camelCase alias)"""
@@ -672,7 +679,7 @@ class Client:
 
     def on_chat_data(self, callback: Callable[[bytes, int, int, Metadata], None]) -> None:
         """
-        Register a meeting chat callback (2026-11 SDK). Supports executor and async coroutines.
+        Register a meeting chat callback. Supports executor and async coroutines.
 
         When chat is not supported by this platform's SDK (SDK_FEATURES['CHAT'] == 0)
         a warning is logged and the callback never fires.
@@ -936,10 +943,10 @@ class SessionState(IntEnum): ...
 class StreamState(IntEnum): ...
 class EventType(IntEnum): ...
 class ZccVoiceEventType(IntEnum):
-    """Zoom Contact Center voice events (legacy V1 numbering; includes CONFERENCE_PARTICIPANT_LEFT=29)"""
+    """Zoom Contact Center voice events (includes CONFERENCE_PARTICIPANT_LEFT=29)"""
     ...
 class EventCode(IntEnum):
-    """Globally unique event codes (2026-11 SDK): common 0-999, meeting 1000-1999, ZCC 2000-2999, Zoom Phone 3000-3999"""
+    """Globally unique event codes: common 0-999, meeting 1000-1999, ZCC 2000-2999, Zoom Phone 3000-3999"""
     ...
 class TransportProtocol(IntEnum):
     WEBSOCKET: int

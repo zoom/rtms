@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-v1.2 feature tests (mirror of tests/ts/rtms.v12.test.ts).
+v1.2 feature tests (mirror of tests/unit/ts/rtms.v12.test.ts).
 
 Covers: SDK capability flags, connection options (SRT/protobuf/ALE), chat
 registration, new constants, event subscription buffering/diagnostics +
@@ -22,7 +22,7 @@ import pytest
 from unittest.mock import patch
 import rtms
 
-VECTORS = json.loads((Path(__file__).resolve().parents[1] / 'fixtures' / 'webhook_vectors.json').read_text(encoding='utf-8'))
+VECTORS = json.loads((Path(__file__).resolve().parents[2] / 'fixtures' / 'webhook_vectors.json').read_text(encoding='utf-8'))
 SECRET = VECTORS['secret']
 HAS_SDK_OPTIONS = rtms.SDK_FEATURES['SET_OPTION'] == 1
 
@@ -32,6 +32,12 @@ def clean_state(monkeypatch):
     with rtms._clients_lock:
         rtms._clients.clear()
     monkeypatch.delenv('ZM_RTMS_WEBHOOK_SECRET', raising=False)
+    # SDK owner-thread bookkeeping is process state: other tests initialize on main
+    monkeypatch.setattr(rtms, '_sdk_owner_ident', None)
+    monkeypatch.setattr(rtms, '_sdk_owner_loop', None)
+    monkeypatch.setattr(rtms, '_sdk_owner_thread', None)
+    monkeypatch.setattr(rtms, '_live_clients', rtms.weakref.WeakSet())
+    monkeypatch.setattr(rtms, '_implicit_loop', None)
     # Other test modules may disable logging or change the format: reset all of it
     rtms.configure_logger({'level': 'error', 'sink': None, 'backend': 'print', 'enabled': True, 'format': 'progressive'})
     yield
@@ -161,11 +167,55 @@ class TestEventSubscriptions:
         c.on_media_connection_interrupted(lambda ts: None)
         c.on_active_speaker_event(lambda *a: None)
         c.on_sharing_event(lambda *a: None)
-        assert c.get_pending_events() == [7, 2, 5, 6]
+        # Event 7 is delivered without a subscription and is never sent: the
+        # server rejects a request that lists it, along with every event after it.
+        assert c.get_pending_events() == [2, 5, 6]
+        assert c.get_subscribed_events() == [7]
         c.unsubscribe_event([7])
         assert c.getPendingEvents() == [2, 5, 6]
         assert c.get_subscribed_events() == []
         assert c.get_failed_subscriptions() == []
+
+    def test_v2_event_code_table_matches_constants(self):
+        names = {
+            'FIRST_PACKET_TIMESTAMP': 'EVENT_FIRST_PACKET_TIMESTAMP',
+            'MEDIA_CONNECTION_INTERRUPTED': 'EVENT_MEDIA_CONNECTION_INTERRUPTED',
+            'MEETING_ACTIVE_SPEAKER_CHANGE': 'EVENT_ACTIVE_SPEAKER_CHANGE',
+            'MEETING_PARTICIPANT_JOIN': 'EVENT_PARTICIPANT_JOIN',
+            'MEETING_PARTICIPANT_LEAVE': 'EVENT_PARTICIPANT_LEAVE',
+            'MEETING_SHARING_START': 'EVENT_SHARING_START',
+            'MEETING_SHARING_STOP': 'EVENT_SHARING_STOP',
+            'MEETING_PARTICIPANT_VIDEO_ON': 'EVENT_PARTICIPANT_VIDEO_ON',
+            'MEETING_PARTICIPANT_VIDEO_OFF': 'EVENT_PARTICIPANT_VIDEO_OFF',
+        }
+        expected = {int(getattr(rtms.EventCode, code)): getattr(rtms, etype) for code, etype in names.items()}
+        assert rtms._EVENT_TYPE_FOR_CODE == expected
+
+    def test_typed_callbacks_accept_v2_event_code_payloads(self, monkeypatch):
+        """SRT/protobuf (protocol V2) deliver event_code instead of event_type."""
+        import json
+        captured = {}
+        monkeypatch.setattr(rtms._ClientBase, 'on_event_ex',
+                            lambda self, cb: captured.setdefault('dispatch', cb) and True)
+        c = rtms.Client()
+        got = []
+        c.on_participant_event(lambda kind, ts, people: got.append(('participant', kind, ts, people)))
+        c.on_active_speaker_event(lambda ts, uid, name: got.append(('speaker', ts, uid, name)))
+        c.on_media_connection_interrupted(lambda ts: got.append(('interrupted', ts)))
+        dispatch = captured['dispatch']
+        dispatch(json.dumps({'event_code': 1001, 'participants': [{'user_id': 7, 'user_name': 'A'}], 'timestamp': 1}))
+        dispatch(json.dumps({'event_code': 1000, 'user_id': 7, 'user_name': 'A', 'timestamp': 2}))
+        dispatch(json.dumps({'event_code': 2, 'timestamp': 4}))
+        # MEDIA_DATA_USER_INFO (4) is not PARTICIPANT_LEAVE (event_type 4).
+        dispatch(json.dumps({'event_code': 4, 'participants': [{'user_id': 7, 'user_name': 'A'}]}))
+        # Protobuf: the SDK fills event_type with the V2 number too.
+        dispatch(json.dumps({'event_code': 4, 'event_type': 4, 'participants': [{'user_id': 7, 'state': 0}]}))
+        dispatch(json.dumps({'event_code': 1001, 'event_type': 1001,
+                             'participants': [{'user_id': 9, 'user_name': 'C', 'state': 0}], 'timestamp': 6}))
+        # V1 still dispatches by event_type.
+        dispatch(json.dumps({'event_type': 4, 'participants': [{'user_id': 7}], 'timestamp': 7}))
+        assert [g[:3] for g in got] == [('participant', 'join', 1), ('speaker', 2, 7), ('interrupted', 4),
+                                        ('participant', 'join', 6), ('participant', 'leave', 7)]
 
     def test_buffer_deduplicates(self):
         c = rtms.Client()
@@ -715,6 +765,184 @@ def _wait(predicate, timeout=2.0):
             return True
         time.sleep(0.005)
     return bool(predicate())
+
+
+# ============================================================================
+# The C SDK binds to the thread that initialized it (join() elsewhere crashes,
+# uninitialize() elsewhere never returns): every client joins on that thread
+# ============================================================================
+
+class TestSdkOwnerThread:
+    @pytest.fixture
+    def native(self, monkeypatch):
+        """Mock the native SDK, recording the thread each call runs on."""
+        import contextlib
+        Native = rtms.Client.__bases__[0]
+        monkeypatch.setattr(rtms.Client, '_sdk_initialized', False)
+        calls = {'initialize': [], 'uninitialize': [], 'alloc': [], 'join': []}
+
+        def record(name):
+            return lambda *a: calls[name].append(threading.get_ident())
+
+        loops = []
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(Native, 'initialize', side_effect=record('initialize')))
+            stack.enter_context(patch.object(Native, 'uninitialize', side_effect=record('uninitialize')))
+            stack.enter_context(patch.object(Native, 'alloc', side_effect=record('alloc')))
+            stack.enter_context(patch.object(Native, 'join', side_effect=record('join')))
+            stack.enter_context(patch.object(Native, 'poll'))
+            stack.enter_context(patch.object(Native, 'release'))
+            calls['loops'] = loops
+            yield calls
+            for loop in loops + ([rtms._implicit_loop] if rtms._implicit_loop else []):
+                loop.stop()
+                loop.join(timeout=2)
+
+    @staticmethod
+    def _client(loop=None):
+        c = rtms.Client()
+        if loop is not None:
+            loop.add(c)
+        return c
+
+    @staticmethod
+    def _join(c, tag='a'):
+        assert c.join(meeting_uuid=f'm-{tag}', rtms_stream_id=f's-{tag}',
+                      server_urls='wss://rtms.zoom.us', signature='sig') is True
+
+    def test_zero_config_clients_share_one_implicit_loop(self, native):
+        implicit_threads = lambda: [t for t in threading.enumerate() if t.name == 'rtms-implicit']
+        before = len(implicit_threads())
+        a, b = self._client(), self._client()
+        self._join(a, 'a')
+        assert _wait(lambda: len(native['join']) == 1)
+        self._join(b, 'b')
+        assert _wait(lambda: len(native['join']) == 2)
+        assert a._assigned_loop is b._assigned_loop is rtms._implicit_loop
+        assert len(set(native['initialize'] + native['join'])) == 1
+        assert len(implicit_threads()) == before + 1
+
+    def test_pool_run_drives_every_loop_on_the_calling_thread(self, native):
+        pool = rtms.EventLoopPool(threads=3, strategy='round_robin')
+        clients = [self._client() for _ in range(3)]
+        assert len({id(pool.add(c)) for c in clients}) == 3   # still spread across loops
+        for i, c in enumerate(clients):
+            self._join(c, str(i))
+        idents = []
+        t = threading.Thread(target=lambda: (idents.append(threading.get_ident()), pool.run()), name='pool-caller')
+        t.start()
+        try:
+            assert _wait(lambda: len(native['join']) == 3)
+            assert set(native['initialize'] + native['alloc'] + native['join']) == set(idents)
+            assert all(c._running for c in clients)
+        finally:
+            pool.stop()
+            t.join(timeout=2)
+        assert not t.is_alive()
+
+    def test_pool_run_stop_on_empty_returns_once_every_loop_is_empty(self, native):
+        pool = rtms.EventLoopPool(threads=2)
+        t = threading.Thread(target=pool.run, kwargs={'stop_on_empty': True})
+        t.start()
+        t.join(timeout=2)
+        assert not t.is_alive()
+
+    def test_join_on_another_thread_fails_instead_of_crashing(self, native):
+        first = rtms.EventLoop(poll_interval=0.005, name='owner-loop').start()
+        other = rtms.EventLoop(poll_interval=0.005, name='other-loop').start()
+        native['loops'] += [first, other]
+        a, b = self._client(first), self._client(other)
+        self._join(a, 'a')
+        assert _wait(lambda: a._running)
+        self._join(b, 'b')
+        assert _wait(lambda: b._released_event.is_set())   # the failed-join path ran
+        assert len(native['join']) == 1          # the SDK never saw the second join
+        assert not b._running
+        assert rtms._sdk_owner_ident == first._thread_ident
+
+    def test_uninitialize_runs_on_the_owning_loop_thread(self, native):
+        loop = rtms.EventLoop(poll_interval=0.005, name='owner-loop').start()
+        native['loops'].append(loop)
+        c = self._client(loop)
+        self._join(c)
+        assert _wait(lambda: c._running)
+        assert c.leave() is True
+        assert rtms.uninitialize() is True
+        assert native['uninitialize'] == [loop._thread_ident]
+        assert rtms._sdk_owner_ident is None and rtms.Client._sdk_initialized is False
+
+    def test_uninitialize_returns_false_when_the_owner_thread_cannot_run_it(self, native):
+        t = threading.Thread(target=rtms.initialize)
+        t.start()
+        t.join()
+        assert rtms.uninitialize() is False      # would block forever inside the SDK
+        assert native['uninitialize'] == []
+        assert rtms.Client._sdk_initialized is True
+
+    def test_uninitialize_on_the_owner_thread_runs_inline(self, native):
+        assert rtms.initialize() is True
+        assert rtms.uninitialize() is True
+        assert native['uninitialize'] == [threading.get_ident()]
+
+    def test_uninitialize_refuses_while_a_client_is_joined(self, native):
+        loop = rtms.EventLoop(poll_interval=0.005, name='owner-loop').start()
+        native['loops'].append(loop)
+        c = self._client(loop)
+        self._join(c)
+        assert _wait(lambda: c._running)
+        assert rtms.uninitialize() is False      # the next poll() would crash in the SDK
+        assert native['uninitialize'] == []
+        assert c.leave() is True
+        assert rtms.uninitialize() is True
+        assert native['uninitialize'] == [loop._thread_ident]
+
+    def test_pending_client_is_read_once_per_drain(self):
+        # join() can store params between two reads; the client must stay pending, not vanish
+        class Flip:
+            reads = 0
+            _added_at = time.monotonic()
+
+            @property
+            def _pending_join_params(self):
+                Flip.reads += 1
+                return None if Flip.reads == 1 else {'meeting_uuid': 'm'}
+        loop = rtms.EventLoop()
+        c = Flip()
+        loop._pending.append(c)
+        loop._drain_pending()
+        assert loop._pending == [c] and Flip.reads == 1
+
+    def test_client_added_but_never_joined_is_dropped_after_the_grace(self, native, monkeypatch):
+        monkeypatch.setattr(rtms, '_ADD_JOIN_GRACE', 0.05)
+        loop = rtms.EventLoop(poll_interval=0.005)
+        c = self._client(loop)
+        t = threading.Thread(target=loop.run, kwargs={'stop_on_empty': True})
+        t.start()
+        t.join(timeout=2)
+        assert not t.is_alive() and c not in loop._pending
+
+    def test_pool_member_stopped_alone_is_wound_down(self, native):
+        pool = rtms.EventLoopPool(threads=2, strategy='round_robin')
+        t = threading.Thread(target=pool.run)
+        t.start()
+        try:
+            assert _wait(lambda: all(l._thread_ident for l in pool.loops))
+            pool.loops[1].stop()
+            assert _wait(lambda: pool.loops[1]._thread_ident is None)
+            assert pool.loops[0]._thread_ident is not None
+        finally:
+            pool.stop()
+            t.join(timeout=2)
+        assert not t.is_alive()
+
+    def test_add_to_a_running_loop_then_join_later_still_joins(self, native):
+        loop = rtms.EventLoop(poll_interval=0.005, name='running-loop').start()
+        native['loops'].append(loop)
+        c = self._client(loop)
+        time.sleep(0.05)                         # several drain cycles before join()
+        self._join(c)
+        assert _wait(lambda: c._running)
+        assert len(native['join']) == 1
 
 
 # ============================================================================

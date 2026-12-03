@@ -154,7 +154,7 @@ def _parse_level(value) -> LogLevel:
 _log_level: LogLevel = _parse_level(os.getenv('ZM_RTMS_LOG_LEVEL', 'info'))
 _log_format = os.getenv('ZM_RTMS_LOG_FORMAT', 'progressive').lower()
 _log_enabled = os.getenv('ZM_RTMS_LOG_ENABLED', 'true').lower() != 'false'
-# 'print' (default, unchanged v1.x output) or 'logging' (stdlib logging module)
+# 'print' (default) or 'logging' (stdlib logging module)
 _log_backend = os.getenv('ZM_RTMS_LOG_BACKEND', 'print').lower()
 _log_sink: Optional[Callable[[dict], None]] = None
 
@@ -165,6 +165,20 @@ _webhook_server = None
 _clients: Dict[int, 'Client'] = {}
 _clients_lock = threading.Lock()
 _sdk_init_lock = threading.Lock()
+# The C SDK binds to the OS thread that initialized it: join() on any other
+# thread crashes inside the SDK and uninitialize() elsewhere never returns.
+# These record that thread (and the EventLoop running on it, if any).
+_sdk_owner_ident: Optional[int] = None
+_sdk_owner_thread: Optional[threading.Thread] = None
+_sdk_owner_loop: Optional['EventLoop'] = None
+# Clients holding a joined native handle: uninitialize() refuses while any remain,
+# because the next poll() of such a client would crash inside the SDK.
+_live_clients: 'weakref.WeakSet[Client]' = weakref.WeakSet()
+# How long a client added to a loop may wait for its join() before it is dropped.
+_ADD_JOIN_GRACE = 5.0
+# Zero-config clients share one implicit loop, so they all join on one thread.
+_implicit_loop: Optional['EventLoop'] = None
+_implicit_loop_lock = threading.Lock()
 _running = False
 _stop_event = threading.Event()
 _run_executor: Optional['Executor'] = None
@@ -221,7 +235,7 @@ def _emit(level: LogLevel, component: str, message: str, details=None, *,
         logger.log(_PY_LOGGING_LEVELS[level], message, extra=extra)
         return
 
-    # Default 'print' backend (unchanged v1.x format)
+    # Default 'print' backend
     timestamp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
     if _log_format == 'json':
         log_data = {
@@ -402,8 +416,8 @@ def generate_signature(client, secret, uuid, rtms_stream_id):
 
 _DEFAULT_WEBHOOK_MAX_BODY = 1024 * 1024
 _DEFAULT_SIGNATURE_TOLERANCE_S = 300
-# Zoom plainToken values never contain ':'; rejecting it prevents signature
-# forgery through the validation endpoint.
+# Accepted plainToken format for endpoint.url_validation. ':' is excluded so a
+# validation response cannot double as a webhook signature.
 _PLAIN_TOKEN_PATTERN = re.compile(r'^[A-Za-z0-9._~-]{8,128}$')
 
 
@@ -486,7 +500,7 @@ def verify_webhook_signature(payload, timestamp: Optional[str], signature: Optio
 
     Pass the raw request body (``bytes``/``str``) whenever possible. A parsed
     ``dict`` is re-serialized as compact JSON (``separators=(',', ':')``,
-    ``ensure_ascii=False``), which matches what Zoom signs for typical payloads.
+    ``ensure_ascii=False``) before verification.
 
     Args:
         payload: Raw request body (preferred) or the parsed payload dict
@@ -605,7 +619,7 @@ def _process_webhook(raw_body: bytes, headers: Mapping, secret: Optional[str], v
 
     # Answer the URL validation challenge only for verified requests: hashing an
     # unverified plainToken with the secret is a signing oracle. With verify
-    # disabled the event reaches the callback as in v1.1.
+    # disabled the event reaches the callback.
     if payload.get('event') == 'endpoint.url_validation' and verify and secret:
         try:
             body = webhook_validation_response((payload.get('payload') or {}).get('plainToken'), secret)
@@ -1122,6 +1136,7 @@ class EventLoop:
         self._thread_ident: Optional[int] = None   # OS thread currently driving the loop
         self._joining: Optional['Client'] = None     # client whose alloc/join is in flight
         self._aio_loop: Optional[asyncio.AbstractEventLoop] = None  # set while run_async() drives this loop
+        self._calls: List[list] = []   # [fn, done_event, result] run on this loop's thread (guarded by _pending_lock)
 
     @property
     def client_count(self) -> int:
@@ -1140,14 +1155,38 @@ class EventLoop:
             client: A Client whose join() will be deferred to this loop's thread
         """
         client._assigned_loop = self
+        client._added_at = time.monotonic()
         with self._pending_lock:
             self._pending.append(client)
 
     def _drain_pending(self) -> None:
         """Called from the loop's thread — alloc and join all waiting clients."""
         with self._pending_lock:
-            pending = self._pending[:]
-            self._pending.clear()
+            calls, self._calls = self._calls, []
+            # add() is called before join(); a client whose join() hasn't stored
+            # its parameters yet stays pending for up to _ADD_JOIN_GRACE seconds.
+            now = time.monotonic()
+            pending, keep, orphans = [], [], []
+            for c in self._pending:
+                if c._pending_join_params is not None:      # read once per client
+                    pending.append(c)
+                elif now - getattr(c, '_added_at', now) < _ADD_JOIN_GRACE:
+                    keep.append(c)
+                else:
+                    orphans.append(c)
+            self._pending = keep
+
+        for c in orphans:
+            log_error('eventloop', f'Dropping a client added to this loop: join() was not called '
+                                   f'within {_ADD_JOIN_GRACE:g} s of add()')
+
+        for call in calls:
+            fn, done = call[0], call[1]
+            try:
+                call[2] = (True, fn())
+            except Exception as e:
+                call[2] = (False, e)
+            done.set()
 
         for client in pending:
             # While alloc/join runs the client is in neither list; _joining lets
@@ -1218,6 +1257,7 @@ class EventLoop:
         self._running = True
         self._stop_event.clear()
         self._thread_ident = threading.get_ident()
+        _adopt_sdk_owner_loop(self)
         log_info('eventloop', f'Starting event loop{" (" + self._name + ")" if self._name else ""} '
                               f'(poll_interval={self._poll_interval}s)')
         try:
@@ -1258,6 +1298,7 @@ class EventLoop:
         self._running = True
         self._stop_event.clear()
         self._thread_ident = threading.get_ident()
+        _adopt_sdk_owner_loop(self)
         self._aio_loop = asyncio.get_running_loop()
         log_info('eventloop', f'Starting async event loop{" (" + self._name + ")" if self._name else ""} '
                               f'(poll_interval={self._poll_interval}s)')
@@ -1288,6 +1329,41 @@ class EventLoop:
             self._clients = [c for c in self._clients if not c._release_requested]
         for c in waiting:
             c._release_native()
+        self._fail_pending_calls()
+
+    def _is_empty(self) -> bool:
+        with self._pending_lock, self._clients_lock:
+            return not self._clients and not self._pending
+
+    def _call_on_loop(self, fn, timeout: float):
+        """Run fn on this loop's thread and return its result.
+
+        Raises TimeoutError if the loop doesn't run it within timeout, and
+        re-raises fn's exception.
+        """
+        call = [fn, threading.Event(), None]
+        with self._pending_lock:
+            if self._thread_ident is None:
+                raise TimeoutError('event loop is not running')
+            self._calls.append(call)
+        if not call[1].wait(timeout):
+            with self._pending_lock:
+                if call in self._calls:
+                    self._calls.remove(call)
+            if not call[1].is_set():
+                raise TimeoutError(f'event loop did not respond within {timeout} s')
+        ok, value = call[2]
+        if not ok:
+            raise value
+        return value
+
+    def _fail_pending_calls(self) -> None:
+        """On loop exit, wake callers of _call_on_loop() that will never be served."""
+        with self._pending_lock:
+            calls, self._calls = self._calls, []
+        for call in calls:
+            call[2] = (False, TimeoutError('event loop stopped'))
+            call[1].set()
 
     def _owns(self, client: 'Client') -> str:
         """Return 'pending', 'active' or '' for a client's state on this loop."""
@@ -1357,11 +1433,12 @@ class EventLoop:
 
 class EventLoopPool:
     """
-    A pool of EventLoop threads that distributes clients across N SDK I/O threads.
+    A pool of EventLoops that distributes clients across N loops.
 
-    Use this for high-concurrency deployments where many clients share a fixed
-    number of threads. Each client is permanently assigned to one loop for its
-    entire lifetime.
+    run() and run_async() drive every loop on one thread: the C SDK only works
+    on the thread that initialized it. Each client is permanently assigned to
+    one loop for its entire lifetime; use executor= on Client for parallel
+    callback work.
 
     Usage::
 
@@ -1377,9 +1454,8 @@ class EventLoopPool:
         await pool.run_async()        # or pool.run()
 
     Scaling guidance:
-    - 1 thread per ~25 clients is a reasonable starting point
     - Use executor= on Client for CPU/IO-heavy callbacks
-    - Monitor loop.client_count to tune thread count
+    - Monitor loop.client_count for per-loop load visibility
     """
 
     def __init__(
@@ -1390,7 +1466,7 @@ class EventLoopPool:
     ):
         """
         Args:
-            threads: Number of SDK I/O threads (default: 4)
+            threads: Number of loops to spread clients over (default: 4)
             poll_interval: Seconds between poll cycles per loop (default: 0.01)
             strategy: Client routing strategy — 'least_loaded' or 'round_robin'
         """
@@ -1433,12 +1509,50 @@ class EventLoopPool:
 
     def run(self, stop_on_empty: bool = False) -> None:
         """
-        Run all loops. Starts N-1 loops as background daemon threads and runs
-        the last one on the current thread (blocking).
+        Run all loops on the current thread (blocking), as run_async() does.
+
+        The C SDK must be driven from the single thread that initialized it,
+        so the loops take turns on this thread rather than running on
+        separate threads. Use executor= on Client to run callbacks in parallel.
+
+        Args:
+            stop_on_empty: Stop automatically when no loop has clients left
         """
-        for loop in self._loops[:-1]:
-            loop.start()
-        self._loops[-1].run(stop_on_empty=stop_on_empty)
+        loops = self._loops
+        ident = threading.get_ident()
+        for loop in loops:
+            loop._running = True
+            loop._stop_event.clear()
+            loop._thread_ident = ident
+            _adopt_sdk_owner_loop(loop)
+            log_info('eventloop', f'Starting event loop ({loop._name}) (poll_interval={loop._poll_interval}s)')
+        wound_down = set()
+        try:
+            while True:
+                active = []
+                for l in loops:
+                    if l._running and not l._stop_event.is_set():
+                        active.append(l)
+                    elif id(l) not in wound_down:
+                        # A member stopped on its own: wind it down as EventLoop.run() does on exit
+                        wound_down.add(id(l))
+                        l._running = False
+                        l._release_pending_requests()
+                if not active:
+                    break
+                for loop in active:
+                    loop._drain_pending()
+                    loop._poll_all()
+                if stop_on_empty and all(loop._is_empty() for loop in active):
+                    break
+                time.sleep(min(l._poll_interval for l in active))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            for loop in loops:
+                loop._running = False
+                loop._release_pending_requests()
+            log_debug('eventloop', 'Event loop pool stopped')
 
     async def run_async(self, stop_on_empty: bool = False) -> None:
         """
@@ -1484,6 +1598,36 @@ def _check_server_urls(server_urls: str) -> None:
             log_warn('client', f'server_urls entry "{raw}" is not a wss:// Zoom media server '
                                '(*.zoom.us / *.zoomgov.com). Verify webhook signatures so forged events cannot '
                                'redirect the SDK. Set ZM_RTMS_ALLOW_ANY_SERVER_URL=true to silence.')
+
+
+# Signalling protocol V2 (used by SRT and protobuf) identifies events by
+# event_code instead of event_type. Meeting event codes with an event_type
+# equivalent; other codes have no typed handler.
+_EVENT_TYPE_FOR_CODE = {
+    1: 1,       # FIRST_PACKET_TIMESTAMP
+    2: 7,       # MEDIA_CONNECTION_INTERRUPTED
+    1000: 2,    # ACTIVE_SPEAKER_CHANGE
+    1001: 3,    # PARTICIPANT_JOIN
+    1002: 4,    # PARTICIPANT_LEAVE
+    1003: 5,    # SHARING_START
+    1004: 6,    # SHARING_STOP
+    1005: 8,    # PARTICIPANT_VIDEO_ON
+    1006: 9,    # PARTICIPANT_VIDEO_OFF
+}
+
+
+# event_code is authoritative when present: with protobuf the SDK also fills
+# event_type, with the same (V2) number.
+def _event_type_of(data):
+    if not isinstance(data, dict):
+        return None
+    code = data.get('event_code')
+    if isinstance(code, int) and not isinstance(code, bool):
+        return _EVENT_TYPE_FOR_CODE.get(code)
+    event_type = data.get('event_type')
+    if isinstance(event_type, int) and not isinstance(event_type, bool):
+        return event_type
+    return None
 
 
 class Client(_ClientBase):
@@ -1634,15 +1778,22 @@ class Client(_ClientBase):
             _default_loop.add(self)
             return True
 
-        # Zero-config (Tier 0): no loop assigned and no run() active —
-        # create an implicit single-client EventLoop as a background daemon thread.
-        log_debug("client", "No EventLoop assigned — creating implicit single-client loop")
-        implicit_loop = EventLoop(
-            poll_interval=params.get('poll_interval', 10) / 1000.0,
-            name='rtms-implicit',
-        )
-        implicit_loop.add(self)
-        implicit_loop.start()
+        # Zero-config (Tier 0): no loop assigned and no run() active — use the
+        # implicit EventLoop, one background daemon thread shared by all such
+        # clients (the SDK only accepts joins on the thread that initialized it).
+        global _implicit_loop
+        interval = params.get('poll_interval', 10) / 1000.0
+        with _implicit_loop_lock:
+            loop = _implicit_loop
+            if loop is None or loop._thread is None or not loop._thread.is_alive():
+                log_debug("client", "No EventLoop assigned — starting the implicit loop")
+                loop = _implicit_loop = EventLoop(poll_interval=interval, name='rtms-implicit')
+                loop.add(self)
+                loop.start()
+            else:
+                log_debug("client", "No EventLoop assigned — using the implicit loop")
+                loop._poll_interval = min(loop._poll_interval, interval)
+                loop.add(self)
         return True
 
     def _do_alloc_and_join(self) -> None:
@@ -1653,6 +1804,7 @@ class Client(_ClientBase):
           1. alloc()  — creates the C SDK handle (rtms_alloc)
           2. join()   — registers callbacks and connects (rtms_set_callbacks + rtms_join)
         """
+        global _sdk_owner_ident, _sdk_owner_thread, _sdk_owner_loop
         params = self._pending_join_params
         if params is None:
             raise RuntimeError("_do_alloc_and_join called with no pending join params")
@@ -1711,10 +1863,18 @@ class Client(_ClientBase):
                         log_debug("client", "Trying SDK initialization with empty CA path")
                         _ClientBase.initialize("", verify, user_agent)
                     Client._sdk_initialized = True
+                    _sdk_owner_ident = threading.get_ident()
+                    _sdk_owner_thread = threading.current_thread()
+                    _sdk_owner_loop = self._assigned_loop
                     log_debug("client", "SDK initialized successfully")
+                owner = _sdk_owner_ident
+            # Joining on another thread would crash inside the SDK: fail this join instead.
+            if owner is not None and owner != threading.get_ident():
+                raise RuntimeError(_sdk_thread_error('join()'))
 
             # Phase 2: allocate C SDK handle on this thread
             super().alloc()
+            _live_clients.add(self)
 
             session_type = 'meeting' if meeting_uuid else 'webinar' if webinar_uuid else 'engagement' if engagement_id else 'session'
             log_info("client", f"Joining {session_type}: {instance_id}")
@@ -1853,7 +2013,7 @@ class Client(_ClientBase):
     onTranscriptData = on_transcript_data
 
     def on_chat_data(self, callback) -> None:
-        """Register a meeting chat callback (2026-11 SDK). Supports executor and async coroutines.
+        """Register a meeting chat callback. Supports executor and async coroutines.
 
         The callback receives ``(data: bytes, size: int, timestamp: int, metadata: Metadata)``.
 
@@ -2095,7 +2255,7 @@ class Client(_ClientBase):
                 self._raw_event_callback(event_data)
             try:
                 data = json.loads(event_data)
-                event_type = data.get('event_type')
+                event_type = _event_type_of(data)
                 log_trace('events', f'dispatch event_type={event_type}', {'raw': event_data})
 
                 if event_type == EVENT_PARTICIPANT_JOIN:
@@ -2368,6 +2528,7 @@ class Client(_ClientBase):
             self._release_ok = False
         finally:
             self._released_event.set()
+            _live_clients.discard(self)
             _drain_native_logs()
         return self._release_ok
 
@@ -2422,15 +2583,64 @@ class Client(_ClientBase):
 
         self._webhook_server.start(callback)
 
+def _adopt_sdk_owner_loop(loop: 'EventLoop') -> None:
+    """A loop that starts on the SDK owner thread can run uninitialize() there."""
+    global _sdk_owner_loop
+    with _sdk_init_lock:
+        if _sdk_owner_ident is not None and _sdk_owner_ident == loop._thread_ident:
+            _sdk_owner_loop = loop
+
+
+def _sdk_thread_error(operation: str) -> str:
+    t = _sdk_owner_thread
+    owner_name = 'an unknown thread' if t is None else (t.name if t.is_alive() else f'{t.name}, which has exited')
+    return (f"{operation} must run on the thread that initialized the RTMS SDK "
+            f"({owner_name}), but was called on {threading.current_thread().name}. "
+            "Run all clients on one event loop (rtms.run(), rtms.run_async(), one EventLoop "
+            "or EventLoopPool), or let it initialize the SDK instead of calling rtms.initialize().")
+
+
+def _uninitialize_here():
+    global _sdk_owner_ident, _sdk_owner_thread, _sdk_owner_loop
+    live = [c for c in list(_live_clients) if not c._released_event.is_set()]
+    if live:
+        raise RuntimeError(f'{len(live)} client(s) are still joined; call leave() on each '
+                           'client before uninitialize()')
+    _ClientBase.uninitialize()
+    # Reset under the init lock so a concurrent first join can't record an owner in between
+    with _sdk_init_lock:
+        Client._sdk_initialized = False
+        _sdk_owner_ident = None
+        _sdk_owner_thread = None
+        _sdk_owner_loop = None
+
+
+_UNINITIALIZE_TIMEOUT = 30.0
+
+
 def uninitialize():
     """
     Uninitialize the RTMS SDK.
 
     Call this when you're done using the SDK to release resources.
+
+    The SDK only shuts down on the thread that initialized it. When that is
+    an EventLoop thread that is still running, the call is handed to it.
+    Otherwise, or while a client is still joined, this logs why and returns
+    False instead of blocking forever or crashing the next poll.
     """
     try:
-        _ClientBase.uninitialize()
-        Client._sdk_initialized = False
+        # Read under the lock: waits for an in-flight first initialize. Not held
+        # while waiting on the loop, which takes this lock in _do_alloc_and_join.
+        with _sdk_init_lock:
+            owner, loop = _sdk_owner_ident, _sdk_owner_loop
+        if owner is None or owner == threading.get_ident():
+            _uninitialize_here()
+        elif loop is not None and loop._thread_ident == owner:
+            loop._call_on_loop(_uninitialize_here, _UNINITIALIZE_TIMEOUT)
+        else:
+            log_error("rtms", _sdk_thread_error('uninitialize()'))
+            return False
         return True
     except Exception as e:
         log_error("rtms", f"Error uninitializing RTMS SDK: {e}")
@@ -2450,10 +2660,16 @@ def initialize(ca_path=None):
     Returns:
         bool: True if initialization was successful
     """
+    global _sdk_owner_ident, _sdk_owner_thread, _sdk_owner_loop
     ca_path = find_ca_certificate(ca_path)
     try:
-        _ClientBase.initialize(ca_path)
-        Client._sdk_initialized = True
+        with _sdk_init_lock:
+            _ClientBase.initialize(ca_path)
+            if not Client._sdk_initialized or _sdk_owner_ident is None:
+                _sdk_owner_ident = threading.get_ident()
+                _sdk_owner_thread = threading.current_thread()
+                _sdk_owner_loop = None
+            Client._sdk_initialized = True
         return True
     except Exception as e:
         log_error("rtms", f"Error initializing RTMS SDK: {e}")
