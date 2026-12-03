@@ -70,9 +70,7 @@ public:
         if (pending_ale_set_)            client_->setApplicationLayerEncryption(pending_ale_);
         if (!pending_proxy_type_.empty()) client_->setProxy(pending_proxy_type_, pending_proxy_url_);
 
-        // Replay event subscriptions buffered before alloc(). Previously these
-        // were dropped, so e.g. on_active_speaker_event() registered before
-        // join() never subscribed to the event.
+        // Replay event subscriptions buffered before alloc().
         if (!pending_subscriptions_.empty()) {
             RTMS_LOG(Debug, "events", "", "replaying " << pending_subscriptions_.size()
                      << " event subscription(s) buffered before alloc()");
@@ -165,7 +163,7 @@ public:
     }
 
     // ========================================================================
-    // Connection options (2026-11 SDK). Validated eagerly (same rules and
+    // Connection options. Validated eagerly (same rules and
     // messages as Node), buffered pre-alloc, applied at join.
     // ========================================================================
 
@@ -342,12 +340,25 @@ public:
 
     // Diagnostics: events accepted by the SDK, still queued (pre-alloc or
     // pre-join-confirm), and rejected when the queue was flushed.
+    // Before alloc(), report the buffer the way the core will once it is
+    // replayed: implicit events count as subscribed, never as pending.
     std::vector<int> getSubscribedEvents() const {
-        return client_ ? client_->subscribedEvents() : std::vector<int>{};
+        if (client_) return client_->subscribedEvents();
+        std::vector<int> implicit;
+        for (int event : pending_subscriptions_) {
+            if (rtms::Client::isImplicitEvent(event)) implicit.push_back(event);
+        }
+        return implicit;
     }
 
     std::vector<int> getPendingEvents() const {
-        if (!client_) return pending_subscriptions_;
+        if (!client_) {
+            std::vector<int> pending;
+            for (int event : pending_subscriptions_) {
+                if (!rtms::Client::isImplicitEvent(event)) pending.push_back(event);
+            }
+            return pending;
+        }
         return client_->pendingEvents();
     }
 
@@ -965,7 +976,7 @@ PYBIND11_MODULE(_rtms, m) {
     m.attr("EVENT_USER_END") = py::int_(static_cast<int>(ZCC_VOICE_EVENT_TYPE::USER_END));
     m.attr("EVENT_USER_HOLD") = py::int_(static_cast<int>(ZCC_VOICE_EVENT_TYPE::USER_HOLD));
     m.attr("EVENT_USER_UNHOLD") = py::int_(static_cast<int>(ZCC_VOICE_EVENT_TYPE::USER_UNHOLD));
-    // Meeting private chat group events (2026-11 SDK)
+    // Meeting private chat group events
     m.attr("EVENT_CHAT_GROUP_CREATE")               = py::int_(static_cast<int>(EVENT_TYPE::CHAT_GROUP_CREATE));
     m.attr("EVENT_CHAT_GROUP_DELETE")               = py::int_(static_cast<int>(EVENT_TYPE::CHAT_GROUP_DELETE));
     m.attr("EVENT_CHAT_GROUP_MEMBERS_ADD")          = py::int_(static_cast<int>(EVENT_TYPE::CHAT_GROUP_MEMBERS_ADD));
@@ -1128,7 +1139,7 @@ PYBIND11_MODULE(_rtms, m) {
     eventType["USER_END"]          = (int)ZCC_VOICE_EVENT_TYPE::USER_END;
     eventType["USER_HOLD"]         = (int)ZCC_VOICE_EVENT_TYPE::USER_HOLD;
     eventType["USER_UNHOLD"]       = (int)ZCC_VOICE_EVENT_TYPE::USER_UNHOLD;
-    // Meeting private chat group events (2026-11 SDK). Appended last: values
+    // Meeting private chat group events. Appended last: values
     // 10-13 overlap the ZCC USER_* entries (event types are only unique within
     // a product), and IntEnum keeps the first name for a value.
     eventType["CHAT_GROUP_CREATE"]               = (int)EVENT_TYPE::CHAT_GROUP_CREATE;
@@ -1138,7 +1149,7 @@ PYBIND11_MODULE(_rtms, m) {
     eventType["CHAT_GROUP_MEMBER_STATUS_UPDATE"] = (int)EVENT_TYPE::CHAT_GROUP_MEMBER_STATUS_UPDATE;
     m.attr("EventType") = eventType;
 
-    // ZCC voice event types (legacy V1 numbering, complete set)
+    // ZCC voice event types (complete set)
     py::dict zccVoiceEventType;
     zccVoiceEventType["UNDEFINED"]                        = (int)ZCC_VOICE_EVENT_TYPE::UNDEFINED;
     zccVoiceEventType["CONSUMER_ANSWERED"]                = (int)ZCC_VOICE_EVENT_TYPE::CONSUMER_ANSWERED;
@@ -1170,7 +1181,7 @@ PYBIND11_MODULE(_rtms, m) {
     zccVoiceEventType["QUEUE_WAITING"]                    = (int)ZCC_VOICE_EVENT_TYPE::QUEUE_WAITING;
     m.attr("ZccVoiceEventType") = zccVoiceEventType;
 
-    // Globally unique event codes (server RtmsEventCode, 2026-11 SDK)
+    // Globally unique event codes
     py::dict eventCode;
     eventCode["UNDEFINED"]                                    = (int)EVENT_CODE::UNDEFINED;
     eventCode["FIRST_PACKET_TIMESTAMP"]                       = (int)EVENT_CODE::FIRST_PACKET_TIMESTAMP;
@@ -1222,7 +1233,7 @@ PYBIND11_MODULE(_rtms, m) {
     eventCode["ZP_CALL_TRANSFER_COMPLETED"]                   = (int)EVENT_CODE::ZP_CALL_TRANSFER_COMPLETED;
     m.attr("EventCode") = eventCode;
 
-    // Connection options (2026-11 SDK set_option)
+    // Connection options
     py::dict transportProtocol;
     transportProtocol["WEBSOCKET"] = (int)TRANSPORT_PROTOCOL::WEBSOCKET;
     transportProtocol["SRT"]       = (int)TRANSPORT_PROTOCOL::SRT;

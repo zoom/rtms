@@ -173,7 +173,7 @@ export const EVENT_USER_UNHOLD: number;
 export const EVENT_PARTICIPANT_VIDEO_ON: number;
 /** Event type: participant camera turned off (subscribe via onParticipantVideo) */
 export const EVENT_PARTICIPANT_VIDEO_OFF: number;
-/** Event type: private chat group created (meeting chat, 2026-11 SDK) */
+/** Event type: private chat group created (meeting chat) */
 export const EVENT_CHAT_GROUP_CREATE: number;
 /** Event type: private chat group(s) deleted */
 export const EVENT_CHAT_GROUP_DELETE: number;
@@ -250,8 +250,8 @@ export interface AiTargetLanguage {
   /** AI engine name (e.g. "zoom_ai") */
   engine: string;
   /**
-   * Participant user ids this target language applies to (2026-11 SDK;
-   * empty on platforms whose SDK does not provide it). Unsigned 32-bit values.
+   * Participant user ids this target language applies to (empty when not
+   * provided). Unsigned 32-bit values.
    */
   userIds?: number[];
 }
@@ -270,7 +270,7 @@ export interface AiInterpreter {
   channelNum: number;
   /** Sample rate of the interpreter stream in Hz */
   sampleRate: number;
-  /** Voice-clone consent flag reported by the SDK (2026-11 SDK; 0 otherwise) */
+  /** Voice-clone consent flag (0 when not provided) */
   voiceCloneConsent?: number;
   /** Active target language entries (up to 100) */
   targets: AiTargetLanguage[];
@@ -287,7 +287,7 @@ export interface Metadata {
   /** The user ID of the Zoom participant */
   userId: number;
   /**
-   * Zoom Contact Center channel identifier (2026-11 SDK). ZCC audio and
+   * Zoom Contact Center channel identifier. ZCC audio and
    * transcript carry no user id or name: use `channelId` to attribute speech.
    * Empty string when not provided or not supported on this platform.
    */
@@ -707,12 +707,12 @@ export type VideoDataCallback = (buffer: Buffer, size: number, timestamp: number
 export type TranscriptDataCallback = (buffer: Buffer, size: number, timestamp: number, metadata: Metadata) => void;
 
 /**
- * Callback for meeting chat messages (2026-11 SDK)
+ * Callback for meeting chat messages
  *
  * @param buffer Chat payload as delivered by the SDK
  * @param size Size of the payload in bytes
  * @param timestamp Timestamp from the payload
- * @param metadata Sender metadata as provided by the SDK (may be empty for chat)
+ * @param metadata Sender metadata
  *
  * @category Callbacks
  */
@@ -833,7 +833,7 @@ export class Client {
   enableDeskshare(enable: boolean): boolean;
 
   /**
-   * Enable or disable meeting chat data (2026-11 SDK).
+   * Enable or disable meeting chat data.
    * @returns false when chat is not supported by this platform's SDK
    */
   enableChat(enable: boolean): boolean;
@@ -863,7 +863,7 @@ export class Client {
   setApplicationLayerEncryption(enable: boolean): boolean;
 
   /**
-   * Register a callback for meeting chat messages (2026-11 SDK)
+   * Register a callback for meeting chat messages
    *
    * @returns false (and logs a warning) when chat is not supported by this
    *   platform's SDK; the callback is stored but never fires
@@ -1101,10 +1101,12 @@ export class Client {
   onSessionUpdate(callback: SessionUpdateCallback): boolean;
 
   /**
-   * Sets a callback for raw SDK user update events (participant join/leave)
+   * Sets a callback for participant join/leave, one call per participant
    *
-   * This is the low-level SDK callback. For most use cases, prefer onParticipantEvent
-   * which provides a more convenient API with automatic event subscription.
+   * Driven by the participant join and leave events (EVENT_PARTICIPANT_JOIN,
+   * EVENT_PARTICIPANT_LEAVE), which are subscribed automatically. `op` is
+   * USER_JOIN or USER_LEAVE. For the event timestamp and batched participants,
+   * use onParticipantEvent.
    *
    * @param callback The callback function to invoke
    * @returns true if the callback was set successfully
@@ -1698,17 +1700,17 @@ export interface EventType {
   MEDIA_CONNECTION_INTERRUPTED: number;
   PARTICIPANT_VIDEO_ON: number;
   PARTICIPANT_VIDEO_OFF: number;
-  /** @deprecated ZCC event (overlaps PARTICIPANT_VIDEO_ON); use ZccVoiceEventType or EventCode */
+  /** ZCC event (same value as PARTICIPANT_VIDEO_ON); see also ZccVoiceEventType and EventCode */
   CONSUMER_ANSWERED: number;
-  /** @deprecated ZCC event (overlaps PARTICIPANT_VIDEO_OFF); use ZccVoiceEventType or EventCode */
+  /** ZCC event (same value as PARTICIPANT_VIDEO_OFF); see also ZccVoiceEventType and EventCode */
   CONSUMER_END: number;
-  /** @deprecated ZCC event; use ZccVoiceEventType or EventCode */
+  /** ZCC event; see also ZccVoiceEventType and EventCode */
   USER_ANSWERED: number;
-  /** @deprecated ZCC event; use ZccVoiceEventType or EventCode */
+  /** ZCC event; see also ZccVoiceEventType and EventCode */
   USER_END: number;
-  /** @deprecated ZCC event; use ZccVoiceEventType or EventCode */
+  /** ZCC event; see also ZccVoiceEventType and EventCode */
   USER_HOLD: number;
-  /** @deprecated ZCC event; use ZccVoiceEventType or EventCode */
+  /** ZCC event; see also ZccVoiceEventType and EventCode */
   USER_UNHOLD: number;
   CHAT_GROUP_CREATE: number;
   CHAT_GROUP_DELETE: number;
@@ -1718,7 +1720,7 @@ export interface EventType {
 }
 
 /**
- * Zoom Contact Center voice event types (legacy V1 numbering; unique only within ZCC)
+ * Zoom Contact Center voice event types (unique only within ZCC)
  *
  * @category Constants
  */
@@ -1754,7 +1756,7 @@ export interface ZccVoiceEventType {
 }
 
 /**
- * Globally unique RTMS event codes (server RtmsEventCode, 2026-11 SDK). Ranges: common 0-999, meeting 1000-1999, ZCC 2000-2999, Zoom Phone 3000-3999
+ * Globally unique RTMS event codes. Ranges: common 0-999, meeting 1000-1999, ZCC 2000-2999, Zoom Phone 3000-3999
  *
  * @category Constants
  */
@@ -1810,7 +1812,7 @@ export interface EventCode {
 }
 
 /**
- * Media transport (2026-11 SDK). See {@link Client.setTransportProtocol}
+ * Media transport. See {@link Client.setTransportProtocol}
  *
  * @category Constants
  */
@@ -1820,7 +1822,7 @@ export interface TransportProtocol {
 }
 
 /**
- * SDK <-> server message format (2026-11 SDK). See {@link Client.setMessageFormat}
+ * SDK <-> server message format. See {@link Client.setMessageFormat}
  *
  * @category Constants
  */
@@ -1831,7 +1833,6 @@ export interface MessageFormat {
 
 /**
  * Capabilities of the RTMS SDK this module was built against (1 = supported).
- * Linux builds use the 2026-11 SDK; other platforms may not support every feature.
  *
  * @category Constants
  */

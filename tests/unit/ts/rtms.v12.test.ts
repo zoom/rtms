@@ -16,8 +16,8 @@ import { execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import * as path from 'path';
 
-const BUILD = path.resolve(__dirname, '../../build/Release/index.js');
-const VECTORS = JSON.parse(readFileSync(path.resolve(__dirname, '../fixtures/webhook_vectors.json'), 'utf8'));
+const BUILD = path.resolve(__dirname, '../../../build/Release/index.js');
+const VECTORS = JSON.parse(readFileSync(path.resolve(__dirname, '../../fixtures/webhook_vectors.json'), 'utf8'));
 const SIGNATURE_CASES: Array<[string, any]> = VECTORS.signatures.map((v: any) => [v.name, v]);
 
 /** Run an async ESM snippet with `rtms` in scope; it must call `out(value)`. */
@@ -229,10 +229,14 @@ describe('v1.2 features — real built module', () => {
         c.onActiveSpeakerEvent(() => {});
         c.onSharingEvent(() => {});
         const pending = c.getPendingEvents();
+        const subscribedBefore = c.getSubscribedEvents();
         c.unsubscribeEvent([7]);
-        out({ pending, after: c.getPendingEvents(), subscribed: c.getSubscribedEvents(), failed: c.getFailedSubscriptions() });
+        out({ pending, subscribedBefore, after: c.getPendingEvents(), subscribed: c.getSubscribedEvents(), failed: c.getFailedSubscriptions() });
       `);
-      expect(r.pending).toEqual([7, 2, 5, 6]);   // the exact batch Otter's SDK log showed
+      // Event 7 is delivered without a subscription and is never sent: the
+      // server rejects a request that lists it, along with every event after it.
+      expect(r.pending).toEqual([2, 5, 6]);
+      expect(r.subscribedBefore).toEqual([7]);
       expect(r.after).toEqual([2, 5, 6]);
       expect(r.subscribed).toEqual([]);
       expect(r.failed).toEqual([]);

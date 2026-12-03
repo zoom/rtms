@@ -1,7 +1,7 @@
-const rtms = require("../../index.ts")
+const rtms = require("../../../index.ts")
 
 // Mock the native addon methods for both Client and global functions
-jest.mock("../../index.ts", () => {
+jest.mock("../../../index.ts", () => {
   // Create mock functions for all methods
   const mockFunctions = {
     // Client class methods

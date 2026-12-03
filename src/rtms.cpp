@@ -106,7 +106,7 @@ AiTargetLanguage::AiTargetLanguage(const ai_target_lan& atl)
       voice_id_(boundedArrayString(atl.voice_id)),
       engine_(boundedArrayString(atl.engine)) {
 #if RTMS_SDK_HAS_OPTIONS
-    // Out-of-range counts mean the field was not populated: report no ids.
+    // Out-of-range counts are treated as no ids.
     const int capacity = static_cast<int>(std::size(atl.user_ids));
     if (atl.user_id_size > 0 && atl.user_id_size <= capacity) {
         user_ids_.assign(atl.user_ids, atl.user_ids + atl.user_id_size);
@@ -131,8 +131,8 @@ AiInterpreter::AiInterpreter(const ai_interpreter& aii)
       voice_clone_consent_(0)
 #endif
 {
-    // A full array (target_size == capacity) is valid; out-of-range values
-    // mean the struct was not populated for this media type.
+    // A full array (target_size == capacity) is valid; out-of-range values are
+    // treated as empty.
     const int capacity = static_cast<int>(std::size(aii.atl));
     int count = (aii.target_size > 0 && aii.target_size <= capacity) ? aii.target_size : 0;
     targets_.reserve(count);
@@ -217,6 +217,8 @@ bool Session::isPaused() const {
 Participant::Participant(const participant_info& info)
     : id_(info.participant_id),
       name_(info.participant_name ? info.participant_name : "") {}
+
+Participant::Participant(int id, string name) : id_(id), name_(std::move(name)) {}
 
 int Participant::id() const {
     return id_;
@@ -668,23 +670,219 @@ const char* sdkResultName(int result) {
     }
 }
 
-// Event ids are sent to the RTMS server as unsigned integers. Flag values that
-// are certain or likely to be rejected; they are still sent (behaviour is
-// unchanged) so that server-side validation remains the source of truth.
+// Event ids must be unsigned. Values that cannot be subscribed are logged and
+// still sent.
 void warnOnSuspiciousEventIds(const std::vector<int>& events, const string& stream_id) {
     for (int event : events) {
         if (event < 0) {
             RTMS_LOG(Warn, "events", stream_id, "event id " << event
-                     << " is negative; the RTMS server requires unsigned event types and may reject the whole subscription");
+                     << " is negative; event types must be unsigned");
         } else if (event == static_cast<int>(EVENT_TYPE::UNDEFINED)) {
             RTMS_LOG(Warn, "events", stream_id, "event id 0 (UNDEFINED) is not a subscribable event");
-        } else if (event == static_cast<int>(EVENT_TYPE::FIRST_PACKET_TIMESTAMP) ||
-                   event == static_cast<int>(EVENT_TYPE::MEDIA_CONNECTION_INTERRUPTED)) {
-            RTMS_LOG(Debug, "events", stream_id, "event id " << event
-                     << " may be delivered without a subscription; if other subscribed events never arrive, "
-                        "try subscribing without it (see ZM_RTMS_LOG_LEVEL=trace output)");
         }
     }
+}
+
+// FIRST_PACKET_TIMESTAMP (1) and MEDIA_CONNECTION_INTERRUPTED (7) are delivered
+// without a subscription. The server rejects a subscription request that
+// lists them ("Invalid event type"), including every other event in it, so
+// they are never sent.
+// The ids to send to the server; the implicit ones go to *implicit.
+std::vector<int> withoutImplicitEvents(const std::vector<int>& events, std::vector<int>* implicit) {
+    std::vector<int> send;
+    for (int event : events) (Client::isImplicitEvent(event) ? *implicit : send).push_back(event);
+    return send;
+}
+
+// ---- Participant event payloads ------------------------------------------------
+// on_event_ex delivers compact JSON, e.g.
+//   {"event_type":3,"participants":[{"user_id":16778240,"user_name":"A"}],"timestamp":1796160770672}
+// This reader extracts only what onUserUpdate needs and rejects malformed input.
+
+struct ParticipantEvent {
+    int event_type = -1;
+    int event_code = -1;   // signalling protocol V2 (SRT, protobuf)
+    std::vector<std::pair<int, string>> participants;
+};
+
+class JsonReader {
+public:
+    explicit JsonReader(const string& s) : s_(s) {}
+
+    bool done() { ws(); return i_ == s_.size(); }
+    bool peek(char c) { ws(); return i_ < s_.size() && s_[i_] == c; }
+    bool consume(char c) { if (!peek(c)) return false; ++i_; return true; }
+
+    bool string_(string* out) {
+        if (!consume('"')) return false;
+        out->clear();
+        while (i_ < s_.size()) {
+            char c = s_[i_++];
+            if (c == '"') return true;
+            if (c != '\\') { out->push_back(c); continue; }
+            if (i_ >= s_.size()) return false;
+            char e = s_[i_++];
+            switch (e) {
+                case '"': case '\\': case '/': out->push_back(e); break;
+                case 'b': out->push_back('\b'); break;
+                case 'f': out->push_back('\f'); break;
+                case 'n': out->push_back('\n'); break;
+                case 'r': out->push_back('\r'); break;
+                case 't': out->push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp;
+                    if (!hex4(&cp)) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        uint32_t lo;
+                        if (i_ + 1 < s_.size() && s_[i_] == '\\' && s_[i_ + 1] == 'u') {
+                            i_ += 2;
+                            if (!hex4(&lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        } else {
+                            return false;
+                        }
+                    }
+                    utf8(cp, out);
+                    break;
+                }
+                default: return false;
+            }
+        }
+        return false;
+    }
+
+    bool integer(long long* out) {
+        ws();
+        size_t start = i_;
+        if (i_ < s_.size() && s_[i_] == '-') ++i_;
+        size_t digits = i_;
+        while (i_ < s_.size() && s_[i_] >= '0' && s_[i_] <= '9') ++i_;
+        if (i_ == digits) return false;
+        // A fraction or exponent is skipped; the integer part is kept.
+        while (i_ < s_.size() && std::strchr(".eE+-0123456789", s_[i_]) && s_[i_] != '\0') ++i_;
+        errno = 0;
+        *out = std::strtoll(s_.c_str() + start, nullptr, 10);
+        return errno == 0;
+    }
+
+    bool skip(int depth = 0) {
+        if (depth > 32) return false;
+        ws();
+        if (i_ >= s_.size()) return false;
+        char c = s_[i_];
+        if (c == '"') { string ignored; return string_(&ignored); }
+        if (c == '{' || c == '[') {
+            char close = c == '{' ? '}' : ']';
+            ++i_;
+            if (consume(close)) return true;
+            do {
+                if (c == '{') {
+                    string key;
+                    if (!string_(&key) || !consume(':')) return false;
+                }
+                if (!skip(depth + 1)) return false;
+            } while (consume(','));
+            return consume(close);
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) { long long ignored; return integer(&ignored); }
+        for (const char* lit : {"true", "false", "null"}) {
+            size_t n = std::strlen(lit);
+            if (s_.compare(i_, n, lit) == 0) { i_ += n; return true; }
+        }
+        return false;
+    }
+
+private:
+    void ws() { while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t' || s_[i_] == '\n' || s_[i_] == '\r')) ++i_; }
+
+    bool hex4(uint32_t* out) {
+        if (i_ + 4 > s_.size()) return false;
+        uint32_t v = 0;
+        for (int k = 0; k < 4; ++k) {
+            char h = s_[i_++];
+            v <<= 4;
+            if (h >= '0' && h <= '9') v |= h - '0';
+            else if (h >= 'a' && h <= 'f') v |= h - 'a' + 10;
+            else if (h >= 'A' && h <= 'F') v |= h - 'A' + 10;
+            else return false;
+        }
+        *out = v;
+        return true;
+    }
+
+    static void utf8(uint32_t cp, string* out) {
+        if (cp < 0x80) {
+            out->push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out->push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out->push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out->push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+
+    const string& s_;
+    size_t i_ = 0;
+};
+
+bool parseParticipant(JsonReader& r, std::pair<int, string>* out) {
+    if (!r.consume('{')) return false;
+    out->first = 0;
+    out->second.clear();
+    if (r.consume('}')) return true;
+    do {
+        string key;
+        if (!r.string_(&key) || !r.consume(':')) return false;
+        if (key == "user_id") {
+            long long id;
+            if (!r.integer(&id)) return false;
+            out->first = static_cast<int>(id);
+        } else if (key == "user_name" && r.peek('"')) {
+            if (!r.string_(&out->second)) return false;
+        } else if (!r.skip()) {
+            return false;
+        }
+    } while (r.consume(','));
+    return r.consume('}');
+}
+
+bool parseParticipantEvent(const string& json, ParticipantEvent* out) {
+    JsonReader r(json);
+    if (!r.consume('{')) return false;
+    if (r.consume('}')) return r.done();
+    do {
+        string key;
+        if (!r.string_(&key) || !r.consume(':')) return false;
+        if (key == "event_type" || key == "event_code") {
+            long long type;
+            if (!r.integer(&type)) return false;
+            (key == "event_type" ? out->event_type : out->event_code) = static_cast<int>(type);
+        } else if (key == "participants" && r.peek('[')) {
+            r.consume('[');
+            if (!r.consume(']')) {
+                do {
+                    std::pair<int, string> p;
+                    if (!parseParticipant(r, &p)) return false;
+                    out->participants.push_back(std::move(p));
+                } while (r.consume(','));
+                if (!r.consume(']')) return false;
+            }
+        } else if (!r.skip()) {
+            return false;
+        }
+    } while (r.consume(','));
+    if (!r.consume('}') || !r.done()) return false;
+    // On protocol V2 the event_code is authoritative: with protobuf the SDK
+    // also fills event_type, with the same (V2) number.
+    if (out->event_code >= 0) out->event_type = Client::eventTypeForCode(out->event_code);
+    return true;
 }
 
 }  // namespace
@@ -692,9 +890,7 @@ void warnOnSuspiciousEventIds(const std::vector<int>& events, const string& stre
 namespace {
 // The Linux RTMS SDK writes rotating log files to ./logs relative to the
 // working directory and reports "failed to open file ... errno = 2" when it is
-// missing (#121). The SDK has no API to change or disable this, so creating
-// the directory is opt-in: ZM_RTMS_SDK_LOG_FILES=true (files can grow to
-// several hundred MB). Without it, behaviour is unchanged.
+// missing (#121). Creating the directory is opt-in: ZM_RTMS_SDK_LOG_FILES=true.
 void prepareSdkLogDirectory() {
 #if defined(__linux__)
     const char* opt_in = std::getenv("ZM_RTMS_SDK_LOG_FILES");
@@ -805,7 +1001,7 @@ void Client::applyMediaConfig(bool apply_defaults) {
 
     auto callConfig = [this](media_parameters* params, int types) {
 #if RTMS_SDK_HAS_OPTIONS
-        // 2026-11 SDK: ALE moved to set_option(); config() takes feature_ids.
+        // Options-API SDK: ALE is set via set_option(); config() takes feature_ids.
         return sdk_->config(params, types, FEATURE_RTMS_APP);
 #else
         return sdk_->config(params, types, ale_ ? 1 : 0, FEATURE_RTMS_APP);
@@ -846,8 +1042,8 @@ void Client::applyMediaConfig(bool apply_defaults) {
     int result = callConfig(native_ptr, media_types);
 
 #if RTMS_SDK_HAS_OPTIONS
-    // Chat has no native params in media_parameters. If the SDK/server rejects
-    // the CHAT bit, don't let that take down audio/video/transcript.
+    // Chat has no native params in media_parameters. If config() fails with the
+    // CHAT bit, retry without it so audio/video/transcript keep streaming.
     if (result != RTMS_SDK_OK && (media_types & MediaType::CHAT) && (media_types & ~MediaType::CHAT)) {
         RTMS_LOG(Warn, "config", log_stream_id_, "config with CHAT failed rc=" << result << " ("
                  << sdkResultName(result) << "); retrying without chat so other media keep streaming; "
@@ -992,9 +1188,14 @@ void Client::applyConnectionOptions() {
     if (ale_set_) apply(RTMS_FEATURE_OPT_ALE, ale_ ? 1 : 0, "ALE");
     if (transport_protocol_) apply(RTMS_FEATURE_OPT_TRANSMIT_PROTOCOL, transport_protocol_, "TRANSMIT_PROTOCOL");
     if (message_format_) apply(RTMS_FEATURE_OPT_MESSAGE_FORMAT, message_format_, "MESSAGE_FORMAT");
+    // The server accepts SRT and protobuf only on signalling protocol V2; the SDK defaults to V1.
+    if (usesProtocolV2()) {
+        apply(RTMS_FEATURE_OPT_PROTOCOL_VERSION, PROTOCOL_V2, "PROTOCOL_VERSION");
+    }
 #endif
-    // Legacy SDK: ALE is passed through config(); transport/format can only be
-    // the defaults (enforced by the validators), so there is nothing to apply.
+    // Without the options API, ALE is passed through config(); transport/format
+    // can only be the defaults (enforced by the validators), so there is
+    // nothing to apply.
 }
 
 // ---- Callback registration ----------------------------------------------------
@@ -1082,13 +1283,90 @@ void Client::setOnEventEx(EventExFn callback) {
 
 // ---- Event subscriptions --------------------------------------------------------
 
+int Client::eventTypeForCode(int code) {
+    switch (static_cast<EVENT_CODE>(code)) {
+        case EVENT_CODE::FIRST_PACKET_TIMESTAMP:        return static_cast<int>(EVENT_TYPE::FIRST_PACKET_TIMESTAMP);
+        case EVENT_CODE::MEDIA_CONNECTION_INTERRUPTED:  return static_cast<int>(EVENT_TYPE::MEDIA_CONNECTION_INTERRUPTED);
+        case EVENT_CODE::MEETING_ACTIVE_SPEAKER_CHANGE: return static_cast<int>(EVENT_TYPE::ACTIVE_SPEAKER_CHANGE);
+        case EVENT_CODE::MEETING_PARTICIPANT_JOIN:      return static_cast<int>(EVENT_TYPE::PARTICIPANT_JOIN);
+        case EVENT_CODE::MEETING_PARTICIPANT_LEAVE:     return static_cast<int>(EVENT_TYPE::PARTICIPANT_LEAVE);
+        case EVENT_CODE::MEETING_SHARING_START:         return static_cast<int>(EVENT_TYPE::SHARING_START);
+        case EVENT_CODE::MEETING_SHARING_STOP:          return static_cast<int>(EVENT_TYPE::SHARING_STOP);
+        case EVENT_CODE::MEETING_PARTICIPANT_VIDEO_ON:  return static_cast<int>(EVENT_TYPE::PARTICIPANT_VIDEO_ON);
+        case EVENT_CODE::MEETING_PARTICIPANT_VIDEO_OFF: return static_cast<int>(EVENT_TYPE::PARTICIPANT_VIDEO_OFF);
+        default:                                        return -1;
+    }
+}
+
+int Client::eventCodeForType(int type) {
+    switch (static_cast<EVENT_TYPE>(type)) {
+        case EVENT_TYPE::FIRST_PACKET_TIMESTAMP:       return static_cast<int>(EVENT_CODE::FIRST_PACKET_TIMESTAMP);
+        case EVENT_TYPE::MEDIA_CONNECTION_INTERRUPTED: return static_cast<int>(EVENT_CODE::MEDIA_CONNECTION_INTERRUPTED);
+        case EVENT_TYPE::ACTIVE_SPEAKER_CHANGE:        return static_cast<int>(EVENT_CODE::MEETING_ACTIVE_SPEAKER_CHANGE);
+        case EVENT_TYPE::PARTICIPANT_JOIN:             return static_cast<int>(EVENT_CODE::MEETING_PARTICIPANT_JOIN);
+        case EVENT_TYPE::PARTICIPANT_LEAVE:            return static_cast<int>(EVENT_CODE::MEETING_PARTICIPANT_LEAVE);
+        case EVENT_TYPE::SHARING_START:                return static_cast<int>(EVENT_CODE::MEETING_SHARING_START);
+        case EVENT_TYPE::SHARING_STOP:                 return static_cast<int>(EVENT_CODE::MEETING_SHARING_STOP);
+        case EVENT_TYPE::PARTICIPANT_VIDEO_ON:         return static_cast<int>(EVENT_CODE::MEETING_PARTICIPANT_VIDEO_ON);
+        case EVENT_TYPE::PARTICIPANT_VIDEO_OFF:        return static_cast<int>(EVENT_CODE::MEETING_PARTICIPANT_VIDEO_OFF);
+        default:                                       return -1;
+    }
+}
+
+bool Client::usesProtocolV2() const {
+    return transport_protocol_ == static_cast<int>(TRANSPORT_PROTOCOL::SRT) ||
+           message_format_ == static_cast<int>(MESSAGE_FORMAT::PROTOBUF);
+}
+
+std::vector<int> Client::wireEventIds(const std::vector<int>& events) const {
+    // V1 subscribes by event_type and V2 by event_code. Values already in the
+    // other scheme are converted; anything else (e.g. ZCC event codes) is sent
+    // unchanged.
+    // Values below 1000 are event types: the common event codes (1-4) overlap
+    // them, so they are never read as codes.
+    const bool v2 = usesProtocolV2();
+    const int first_meeting_code = static_cast<int>(EVENT_CODE::MEETING_ACTIVE_SPEAKER_CHANGE);
+    std::vector<int> wire;
+    wire.reserve(events.size());
+    for (int event : events) {
+        const bool is_code = event >= first_meeting_code;
+        int mapped = -1;
+        if (v2 && !is_code) mapped = eventCodeForType(event);
+        if (!v2 && is_code) mapped = eventTypeForCode(event);
+        wire.push_back(mapped >= 0 ? mapped : event);
+    }
+    if (wire != events) {
+        RTMS_LOG(Debug, "events", log_stream_id_, "event ids " << joinInts(events) << " sent as "
+                 << (v2 ? "protocol V2 event codes " : "event types ") << joinInts(wire));
+    }
+    return wire;
+}
+
+bool Client::isImplicitEvent(int event) {
+    return event == static_cast<int>(EVENT_TYPE::FIRST_PACKET_TIMESTAMP) ||
+           event == static_cast<int>(EVENT_TYPE::MEDIA_CONNECTION_INTERRUPTED);
+}
+
 void Client::subscribeEvent(const std::vector<int>& events) {
     if (events.empty()) return;
     requireSdk("subscribeEvent");
 
     warnOnSuspiciousEventIds(events, log_stream_id_);
 
+    std::vector<int> implicit;
+    const std::vector<int> to_send = withoutImplicitEvents(events, &implicit);
+
     std::unique_lock<mutex> lock(mutex_);
+    for (int event : implicit) {
+        if (std::find(subscribed_events_.begin(), subscribed_events_.end(), event) == subscribed_events_.end()) {
+            subscribed_events_.push_back(event);
+        }
+    }
+    if (!implicit.empty()) {
+        RTMS_LOG(Debug, "events", log_stream_id_, "event " << joinInts(implicit)
+                 << " is delivered without a subscription; not sent in the subscription request");
+    }
+    if (to_send.empty()) return;
 
     // Tearing down (release() is clearing callbacks): the auto-subscriptions in
     // setOnUserUpdate/setOnParticipantVideo must not reach an SDK session that
@@ -1100,42 +1378,55 @@ void Client::subscribeEvent(const std::vector<int>& events) {
 
     // If not yet joined, queue the subscriptions for later
     if (!join_confirmed_) {
-        for (int event : events) {
+        for (int event : to_send) {
             if (std::find(pending_event_subscriptions_.begin(),
                          pending_event_subscriptions_.end(), event) ==
                          pending_event_subscriptions_.end()) {
                 pending_event_subscriptions_.push_back(event);
             }
         }
-        RTMS_LOG(Trace, "events", log_stream_id_, "subscribe " << joinInts(events)
+        RTMS_LOG(Trace, "events", log_stream_id_, "subscribe " << joinInts(to_send)
                  << " queued until join confirm; pending=" << joinInts(pending_event_subscriptions_));
         return;
     }
 
     // Already joined - subscribe immediately (release lock first to avoid holding during SDK call)
     lock.unlock();
-    int result = sdk_->subscribe_event(const_cast<int*>(events.data()), static_cast<int>(events.size()));
-    RTMS_LOG(Trace, "events", log_stream_id_, "subscribe_event " << joinInts(events)
+    std::vector<int> wire = wireEventIds(to_send);
+    int result = sdk_->subscribe_event(wire.data(), static_cast<int>(wire.size()));
+    RTMS_LOG(Trace, "events", log_stream_id_, "subscribe_event " << joinInts(to_send)
              << " rc=" << result << " (" << sdkResultName(result) << ")");
     lock.lock();
 
     if (result != RTMS_SDK_OK) {
-        RTMS_LOG(Warn, "events", log_stream_id_, "subscribe_event " << joinInts(events)
+        RTMS_LOG(Warn, "events", log_stream_id_, "subscribe_event " << joinInts(to_send)
                  << " failed rc=" << result << " (" << sdkResultName(result) << ")");
         throw Exception(result, "subscribe_event failed");
     }
 
     // Track subscribed events for cleanup
-    for (int event : events) {
+    for (int event : to_send) {
         if (std::find(subscribed_events_.begin(), subscribed_events_.end(), event) == subscribed_events_.end()) {
             subscribed_events_.push_back(event);
         }
     }
 }
 
-void Client::unsubscribeEvent(const std::vector<int>& events) {
-    if (events.empty()) return;
+void Client::unsubscribeEvent(const std::vector<int>& requested) {
+    if (requested.empty()) return;
     requireSdk("unsubscribeEvent");
+
+    // Implicit events were never sent, so there is nothing to unsubscribe on the server.
+    std::vector<int> implicit;
+    const std::vector<int> events = withoutImplicitEvents(requested, &implicit);
+    if (!implicit.empty()) {
+        lock_guard<mutex> lock(mutex_);
+        for (int event : implicit) {
+            subscribed_events_.erase(std::remove(subscribed_events_.begin(), subscribed_events_.end(), event),
+                                     subscribed_events_.end());
+        }
+    }
+    if (events.empty()) return;
 
     {
         lock_guard<mutex> lock(mutex_);
@@ -1153,7 +1444,8 @@ void Client::unsubscribeEvent(const std::vector<int>& events) {
         }
     }
 
-    int result = sdk_->unsubscribe_event(const_cast<int*>(events.data()), static_cast<int>(events.size()));
+    std::vector<int> wire = wireEventIds(events);
+    int result = sdk_->unsubscribe_event(wire.data(), static_cast<int>(wire.size()));
     RTMS_LOG(Trace, "events", log_stream_id_, "unsubscribe_event " << joinInts(events)
              << " rc=" << result << " (" << sdkResultName(result) << ")");
     throwIfError(result, "unsubscribe_event");
@@ -1422,10 +1714,8 @@ void Client::processPendingSubscriptions() {
     if (pending_event_subscriptions_.empty()) return;
 
     // Process all pending subscriptions now that we're joined
-    int result = sdk_ ? sdk_->subscribe_event(
-        const_cast<int*>(pending_event_subscriptions_.data()),
-        static_cast<int>(pending_event_subscriptions_.size())
-    ) : RTMS_SDK_INVALID_STATUS;
+    std::vector<int> wire = wireEventIds(pending_event_subscriptions_);
+    int result = sdk_ ? sdk_->subscribe_event(wire.data(), static_cast<int>(wire.size())) : RTMS_SDK_INVALID_STATUS;
 
     RTMS_LOG(Trace, "events", log_stream_id_, "flush pending subscriptions "
              << joinInts(pending_event_subscriptions_) << " rc=" << result << " (" << sdkResultName(result) << ")");
@@ -1439,7 +1729,7 @@ void Client::processPendingSubscriptions() {
             }
         }
     } else {
-        // Previously dropped silently. Keep a record so failures are observable.
+        // Record failures so they are observable.
         RTMS_LOG(Warn, "events", log_stream_id_, "event subscription " << joinInts(pending_event_subscriptions_)
                  << " was rejected by the SDK after join confirm (rc=" << result << " " << sdkResultName(result)
                  << "); these events will not be delivered");
@@ -1502,18 +1792,12 @@ void Client::on_session_update(int op, struct session_info* sess) {
     }
 }
 
+// onUserUpdate is driven by the participant join/leave events (see on_event_ex).
+// The SDK's own user-update callback is not used: it does not report every
+// leave, and using both would deliver each change twice.
 void Client::on_user_update(int op, struct participant_info* pi) {
-    if (!pi) return;
-    UserUpdateFn callback;
-    {
-        lock_guard<mutex> lock(mutex_);
-        callback = user_update_callback_;
-    }
-    Participant participant(*pi);
-    RTMS_LOG(Trace, "events", log_stream_id_, "user update op=" << op << " participant_id=" << participant.id());
-    if (callback) {
-        callback(op, participant);
-    }
+    RTMS_LOG(Trace, "events", log_stream_id_, "sdk user update op=" << op
+             << " participant_id=" << (pi ? pi->participant_id : -1) << " (onUserUpdate uses participant events)");
 }
 
 namespace {
@@ -1595,9 +1879,7 @@ void Client::on_chat_data(unsigned char* data_buf, int size, uint64_t timestamp,
     }
     if (!callback) return;
     vector<uint8_t> data(data_buf, data_buf + size);
-    // The SDK team notes chat metadata is currently empty. It is passed
-    // through (read defensively) so integration tests can detect whether the
-    // SDK delivers initialized metadata for chat.
+    // Chat metadata is passed through and read defensively.
     rtms_metadata empty{};
     Metadata metadata(md ? *md : empty);
     traceFirstFrame(seen_chat_, "chat", log_stream_id_, size, timestamp, metadata);
@@ -1620,14 +1902,35 @@ void Client::on_leave(int reason) {
 void Client::on_event_ex(const std::string& compact_str) {
     if (compact_str.empty()) return;
     EventExFn callback;
+    UserUpdateFn user_update;
     {
         lock_guard<mutex> lock(mutex_);
         callback = event_ex_callback_;
+        user_update = user_update_callback_;
     }
     RTMS_LOG(Trace, "events", log_stream_id_, "on_event_ex " << compact_str
-             << (callback ? "" : " (no handler registered)"));
+             << (callback || user_update ? "" : " (no handler registered)"));
     if (callback) {
         callback(compact_str);
+    }
+    if (user_update) {
+        deliverUserUpdates(compact_str, user_update);
+    }
+}
+
+void Client::deliverUserUpdates(const std::string& compact_str, const UserUpdateFn& callback) {
+    ParticipantEvent event;
+    if (!parseParticipantEvent(compact_str, &event)) return;
+    int op;
+    if (event.event_type == static_cast<int>(EVENT_TYPE::PARTICIPANT_JOIN)) {
+        op = USER_JOIN;
+    } else if (event.event_type == static_cast<int>(EVENT_TYPE::PARTICIPANT_LEAVE)) {
+        op = USER_LEAVE;
+    } else {
+        return;
+    }
+    for (const auto& p : event.participants) {
+        callback(op, Participant(p.first, p.second));
     }
 }
 

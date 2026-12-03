@@ -15,7 +15,7 @@ static Napi::Object buildMetadataObj(Napi::Env env, const rtms::Metadata& metada
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("userName", Napi::String::New(env, metadata.userName()));
     obj.Set("userId", Napi::Number::New(env, metadata.userId()));
-    // ZCC channel id (2026-11 SDK); "" when not provided / unsupported.
+    // ZCC channel id; "" when not provided / unsupported.
     obj.Set("channelId", Napi::String::New(env, metadata.channelId()));
     obj.Set("startTs", Napi::Number::New(env, static_cast<double>(metadata.startTs())));
     obj.Set("endTs", Napi::Number::New(env, static_cast<double>(metadata.endTs())));
@@ -50,11 +50,9 @@ static Napi::Object buildMetadataObj(Napi::Env env, const rtms::Metadata& metada
     return obj;
 }
 
-// Reads an array of event ids. Non-number elements throw TypeError (as before,
-// via napi_number_expected). Numbers that are not 32-bit integers (NaN,
-// fractions, out of range) keep the previous Int32 coercion but are logged,
-// because a coerced/negative id can make the RTMS server reject the
-// subscription silently (ZSEE-210961).
+// Reads an array of event ids. Non-number elements throw TypeError. Numbers
+// that are not 32-bit integers (NaN, fractions, out of range) are coerced to
+// Int32 and logged.
 static bool readEventIds(Napi::Env env, const Napi::Array& arr, std::vector<int>& out) {
     out.clear();
     out.reserve(arr.Length());
@@ -1199,7 +1197,7 @@ Napi::Object NodeClient::init(Napi::Env env, Napi::Object exports) {
     exports.Set(Napi::String::New(env, "EVENT_USER_END"),                     Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_END));
     exports.Set(Napi::String::New(env, "EVENT_USER_HOLD"),                    Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_HOLD));
     exports.Set(Napi::String::New(env, "EVENT_USER_UNHOLD"),                  Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_UNHOLD));
-    // Meeting private chat group events (2026-11 SDK)
+    // Meeting private chat group events
     exports.Set(Napi::String::New(env, "EVENT_CHAT_GROUP_CREATE"),               Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_CREATE));
     exports.Set(Napi::String::New(env, "EVENT_CHAT_GROUP_DELETE"),               Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_DELETE));
     exports.Set(Napi::String::New(env, "EVENT_CHAT_GROUP_MEMBERS_ADD"),          Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_MEMBERS_ADD));
@@ -1348,7 +1346,7 @@ Napi::Object NodeClient::init(Napi::Env env, Napi::Object exports) {
     eventType.Set("USER_END",                     Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_END));
     eventType.Set("USER_HOLD",                    Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_HOLD));
     eventType.Set("USER_UNHOLD",                  Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_UNHOLD));
-    // Meeting private chat group events (2026-11 SDK). Values 10-13 overlap the
+    // Meeting private chat group events. Values 10-13 overlap the
     // ZCC USER_* entries above: event types are only unique within a product.
     eventType.Set("CHAT_GROUP_CREATE",               Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_CREATE));
     eventType.Set("CHAT_GROUP_DELETE",               Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_DELETE));
@@ -1357,7 +1355,7 @@ Napi::Object NodeClient::init(Napi::Env env, Napi::Object exports) {
     eventType.Set("CHAT_GROUP_MEMBER_STATUS_UPDATE", Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_MEMBER_STATUS_UPDATE));
     exports.Set("EventType", eventType);
 
-    // ZCC voice event types (legacy V1 numbering, complete set)
+    // ZCC voice event types (complete set)
     Napi::Object zccVoiceEventType = Napi::Object::New(env);
     zccVoiceEventType.Set("UNDEFINED"                      , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::UNDEFINED));
     zccVoiceEventType.Set("CONSUMER_ANSWERED"              , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::CONSUMER_ANSWERED));
@@ -1389,7 +1387,7 @@ Napi::Object NodeClient::init(Napi::Env env, Napi::Object exports) {
     zccVoiceEventType.Set("QUEUE_WAITING"                  , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::QUEUE_WAITING));
     exports.Set("ZccVoiceEventType", zccVoiceEventType);
 
-    // Globally unique event codes (server RtmsEventCode, 2026-11 SDK)
+    // Globally unique event codes
     Napi::Object eventCode = Napi::Object::New(env);
     eventCode.Set("UNDEFINED"                                  , Napi::Number::New(env, (int)rtms::EVENT_CODE::UNDEFINED));
     eventCode.Set("FIRST_PACKET_TIMESTAMP"                     , Napi::Number::New(env, (int)rtms::EVENT_CODE::FIRST_PACKET_TIMESTAMP));
@@ -1441,7 +1439,7 @@ Napi::Object NodeClient::init(Napi::Env env, Napi::Object exports) {
     eventCode.Set("ZP_CALL_TRANSFER_COMPLETED"                 , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZP_CALL_TRANSFER_COMPLETED));
     exports.Set("EventCode", eventCode);
 
-    // Connection options (2026-11 SDK set_option)
+    // Connection options (set_option)
     Napi::Object transportProtocol = Napi::Object::New(env);
     transportProtocol.Set("WEBSOCKET", Napi::Number::New(env, (int)rtms::TRANSPORT_PROTOCOL::WEBSOCKET));
     transportProtocol.Set("SRT",       Napi::Number::New(env, (int)rtms::TRANSPORT_PROTOCOL::SRT));

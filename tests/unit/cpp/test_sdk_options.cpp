@@ -196,6 +196,29 @@ TEST_CASE("SRT and protobuf are applied via set_option before join", "[client][o
     CHECK(std::find(opts.begin(), opts.end(), std::make_pair((int)RTMS_FEATURE_OPT_TRANSMIT_PROTOCOL, (int)SRT)) != opts.end());
     CHECK(std::find(opts.begin(), opts.end(), std::make_pair((int)RTMS_FEATURE_OPT_MESSAGE_FORMAT, (int)RTMS_MESSAGE_FORMAT_PROTOBUF)) != opts.end());
     CHECK(indexOf(g_mock_state.call_log, "set_option:2=5") < indexOf(g_mock_state.call_log, "join"));
+    // The server accepts SRT and protobuf only on signalling protocol V2.
+    CHECK(std::find(opts.begin(), opts.end(), std::make_pair((int)RTMS_FEATURE_OPT_PROTOCOL_VERSION, (int)PROTOCOL_V2)) != opts.end());
+    CHECK(indexOf(g_mock_state.call_log, "set_option:4=2") < indexOf(g_mock_state.call_log, "join"));
+}
+
+TEST_CASE("SRT alone and protobuf alone each select protocol V2", "[client][options][sdk-options]") {
+    for (int which = 0; which < 2; which++) {
+        Reset _;
+        Client c;
+        if (which == 0) c.setTransportProtocol(static_cast<int>(TRANSPORT_PROTOCOL::SRT));
+        else c.setMessageFormat(static_cast<int>(MESSAGE_FORMAT::PROTOBUF));
+        joinClient(c);
+        const auto& opts = g_mock_state.options_set;
+        CHECK(std::find(opts.begin(), opts.end(), std::make_pair((int)RTMS_FEATURE_OPT_PROTOCOL_VERSION, (int)PROTOCOL_V2)) != opts.end());
+    }
+}
+
+TEST_CASE("WebSocket + JSON joins leave the protocol version at the SDK default", "[client][options][sdk-options]") {
+    Reset _;
+    Client c;
+    c.setApplicationLayerEncryption(true);
+    joinClient(c);
+    for (const auto& o : g_mock_state.options_set) CHECK(o.first != (int)RTMS_FEATURE_OPT_PROTOCOL_VERSION);
 }
 
 TEST_CASE("set_option failure fails join()", "[client][options][sdk-options]") {
@@ -516,8 +539,8 @@ TEST_CASE("release() is idempotent and post-release calls are safe", "[client][l
 TEST_CASE("unsubscribeEvent before join removes the event from the pending queue", "[client][events]") {
     Reset _;
     Client c;
-    c.subscribeEvent({2, 7});
-    c.unsubscribeEvent({7});
+    c.subscribeEvent({2, 5});
+    c.unsubscribeEvent({5});
     CHECK(c.pendingEvents() == std::vector<int>{2});
     CHECK(g_mock_state.unsubscribe_calls == 0);
 
@@ -529,25 +552,25 @@ TEST_CASE("unsubscribeEvent before join removes the event from the pending queue
 TEST_CASE("A rejected pending flush is recorded and logged, not silently dropped", "[client][events]") {
     Reset _;
     Client c;
-    c.subscribeEvent({7, 2, 5, 6});
+    c.subscribeEvent({8, 2, 5, 6});
     joinClient(c);
     g_mock_state.subscribe_result = RTMS_SDK_INVALID_ARGS;
     mock_trigger_join_confirm(0);
 
     CHECK(c.subscribedEvents().empty());
-    CHECK(c.failedSubscriptions() == std::vector<int>({7, 2, 5, 6}));
+    CHECK(c.failedSubscriptions() == std::vector<int>({8, 2, 5, 6}));
     CHECK(c.pendingEvents().empty());
-    CHECK(anyRecordContains(log::drain(), log::Level::Warn, "[7,2,5,6] was rejected by the SDK"));
+    CHECK(anyRecordContains(log::drain(), log::Level::Warn, "[8,2,5,6] was rejected by the SDK"));
 }
 
 TEST_CASE("Successful flush lists subscribed events in order", "[client][events]") {
     Reset _;
     Client c;
-    c.subscribeEvent({7, 2, 5, 6});
+    c.subscribeEvent({8, 2, 5, 6});
     joinClient(c);
     mock_trigger_join_confirm(0);
-    CHECK(g_mock_state.last_subscribed_events == std::vector<int>({7, 2, 5, 6}));
-    CHECK(c.subscribedEvents() == std::vector<int>({7, 2, 5, 6}));
+    CHECK(g_mock_state.last_subscribed_events == std::vector<int>({8, 2, 5, 6}));
+    CHECK(c.subscribedEvents() == std::vector<int>({8, 2, 5, 6}));
     CHECK(c.failedSubscriptions().empty());
 }
 
@@ -575,6 +598,41 @@ TEST_CASE("TRACE logging records the exact subscription batch and rc", "[client]
     auto records = log::drain();
     CHECK(anyRecordContains(records, log::Level::Trace, "subscribe [2] queued until join confirm"));
     CHECK(anyRecordContains(records, log::Level::Trace, "flush pending subscriptions [2] rc=0 (RTMS_SDK_OK)"));
+}
+
+#if RTMS_SDK_HAS_OPTIONS
+TEST_CASE("Protocol V2 (SRT or protobuf) subscribes by event code", "[client][events][sdk-options]") {
+    for (int variant = 0; variant < 2; ++variant) {
+        Reset _;
+        Client c;
+        if (variant == 0) c.setTransportProtocol((int)TRANSPORT_PROTOCOL::SRT);
+        else c.setMessageFormat((int)MESSAGE_FORMAT::PROTOBUF);
+        c.subscribeEvent({2, 3, 4, 7});
+        joinClient(c);
+        mock_trigger_join_confirm(0);
+        CHECK(g_mock_state.last_subscribed_events == std::vector<int>({1000, 1001, 1002}));
+        // Tracked lists keep the ids the app used.
+        CHECK(c.subscribedEvents() == std::vector<int>({7, 2, 3, 4}));
+
+        c.subscribeEvent({5, 6, 8, 9});
+        CHECK(g_mock_state.last_subscribed_events == std::vector<int>({1003, 1004, 1005, 1006}));
+        c.subscribeEvent({1001, 2005});   // codes already: sent unchanged
+        CHECK(g_mock_state.last_subscribed_events == std::vector<int>({1001, 2005}));
+        c.unsubscribeEvent({2});
+        CHECK(g_mock_state.last_unsubscribed_events == std::vector<int>({1000}));
+    }
+}
+#endif
+
+TEST_CASE("Protocol V1 subscribes by event type", "[client][events]") {
+    Reset _;
+    Client c;
+    c.subscribeEvent({2, 3});
+    joinClient(c);
+    mock_trigger_join_confirm(0);
+    CHECK(g_mock_state.last_subscribed_events == std::vector<int>({2, 3}));
+    c.subscribeEvent({1000, 1004, 2005});   // meeting codes map back; others are sent unchanged
+    CHECK(g_mock_state.last_subscribed_events == std::vector<int>({2, 6, 2005}));
 }
 
 TEST_CASE("Negative event ids are flagged (still sent)", "[client][events][log]") {

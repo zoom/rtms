@@ -133,7 +133,7 @@ namespace Logger {
 
   /**
    * Accept LogLevel values and level names ('debug', ...), like Python's
-   * configure_logger. A non-numeric level used to silently drop every record.
+   * configure_logger.
    */
   export function parseLevel(value: unknown): LogLevel {
     if (typeof value === 'number' && Number.isFinite(value)) {
@@ -474,6 +474,29 @@ function findCACertificate(specifiedPath?: string): string {
  * @returns true if initialization succeeded
  * @throws Error if initialization failed
  */
+// Signalling protocol V2 (used by SRT and protobuf) identifies events by
+// event_code instead of event_type. Meeting event codes with an event_type
+// equivalent; other codes have no typed handler.
+const EVENT_TYPE_FOR_CODE: Record<number, number> = {
+  1: 1,       // FIRST_PACKET_TIMESTAMP
+  2: 7,       // MEDIA_CONNECTION_INTERRUPTED
+  1000: 2,    // ACTIVE_SPEAKER_CHANGE
+  1001: 3,    // PARTICIPANT_JOIN
+  1002: 4,    // PARTICIPANT_LEAVE
+  1003: 5,    // SHARING_START
+  1004: 6,    // SHARING_STOP
+  1005: 8,    // PARTICIPANT_VIDEO_ON
+  1006: 9,    // PARTICIPANT_VIDEO_OFF
+};
+
+// event_code is authoritative when present: with protobuf the SDK also fills
+// event_type, with the same (V2) number.
+function eventTypeOf(data: any): number | undefined {
+  if (typeof data?.event_code === 'number') return EVENT_TYPE_FOR_CODE[data.event_code];
+  if (typeof data?.event_type === 'number') return data.event_type;
+  return undefined;
+}
+
 function ensureInitialized(caPath?: string, isVerifyCert?: number, agent?: string): boolean {
   if (isInitialized) {
     Logger.debug('rtms', 'SDK already initialized');
@@ -578,7 +601,7 @@ export interface VerifyWebhookSignatureOptions {
 
 const DEFAULT_WEBHOOK_MAX_BODY = 1024 * 1024;
 const DEFAULT_SIGNATURE_TOLERANCE_S = 300;
-/** Zoom plainToken values never contain ':' — rejecting it prevents signature forgery via the validation endpoint. */
+/** Allowed plainToken characters. Excluding ':' prevents signature forgery via the validation endpoint. */
 const PLAIN_TOKEN_PATTERN = /^[A-Za-z0-9._~-]{8,128}$/;
 
 /** @private */
@@ -590,14 +613,14 @@ function resolveWebhookSecret(secret?: string): string | undefined {
 function webhookBodyToString(body: string | Buffer | object): string {
   if (typeof body === 'string') return body;
   if (Buffer.isBuffer(body)) return body.toString('utf8');
-  // Parsed object: Zoom signs the bytes it sends, which match compact JSON.stringify.
+  // Parsed object: re-serialize as compact JSON.
   return JSON.stringify(body);
 }
 
 /**
  * Keep only a short prefix of an HMAC for logs: enough to compare by eye, but
  * a logged full signature would be a valid signature for an attacker-chosen
- * body (debug logs are often shared).
+ * body.
  * @private
  */
 function redactSignature(sig?: string): string | undefined {
@@ -667,7 +690,7 @@ function logSignatureFailure(check: SignatureCheck, bodyText: string, timestamp:
  * Verify a Zoom webhook request signature (`x-zm-signature`).
  *
  * Pass the raw request body (string or Buffer) whenever possible; a parsed
- * object is re-serialized with `JSON.stringify`, which matches what Zoom signs.
+ * object is re-serialized with `JSON.stringify`.
  *
  * @param body Raw request body (preferred) or the parsed payload
  * @param timestamp Value of the `x-zm-request-timestamp` header
@@ -708,9 +731,7 @@ export function verifyWebhookSignature(body: string | Buffer | object, timestamp
 /**
  * Build the response body for Zoom's `endpoint.url_validation` challenge.
  *
- * Only call this for requests whose signature you have verified, and only for
- * `plainToken` values Zoom generates: hashing arbitrary attacker input with
- * the secret would let an attacker forge `x-zm-signature` values.
+ * Only call this for requests whose signature you have verified.
  *
  * @param plainToken `payload.plainToken` from the validation event
  * @param secret Webhook Secret Token (defaults to `ZM_RTMS_WEBHOOK_SECRET`)
@@ -865,7 +886,7 @@ export function createWebhookHandler(callback: WebhookCallbackUnion, path: strin
 
       // Answer Zoom's URL validation challenge, but only for verified requests:
       // hashing an unverified plainToken with the secret is a signing oracle.
-      // With verify disabled the event reaches the callback as in v1.1.
+      // With verify disabled the event reaches the callback.
       if (payload.event === 'endpoint.url_validation' && verify && secret) {
         try {
           const response = webhookValidationResponse(payload.payload?.plainToken, secret);
@@ -1313,13 +1334,12 @@ function setParameters<T>(
 export interface ClientOptions {
   /**
    * Interval in milliseconds between native poll() calls once joined.
-   * Defaults to 10ms. `0` polls on every event-loop tick (~1ms) and is only
-   * recommended for latency-critical workloads.
+   * Defaults to 10ms. `0` polls on every event-loop tick.
    */
   pollInterval?: number;
 }
 
-/** Default poll interval (ms). Matches the documented value and the Python SDK. */
+/** Default poll interval (ms). */
 const DEFAULT_POLL_INTERVAL_MS = 10;
 
 /**
@@ -1460,7 +1480,7 @@ class Client extends nativeRtms.Client {
       // Parse and dispatch to typed callbacks
       try {
         const data = JSON.parse(eventData);
-        const eventType = data.event_type;
+        const eventType = eventTypeOf(data);
         Logger.trace('events', `dispatch event_type=${eventType}`, { raw: eventData });
 
         switch (eventType) {
@@ -1537,8 +1557,8 @@ class Client extends nativeRtms.Client {
    * It automatically handles initialization, signature generation,
    * and starts background polling for events.
    * 
-   * Accepts either a JoinParams object or the positional form declared in
-   * rtms.d.ts: join(meetingUuid, rtmsStreamId, signature, serverUrls, timeout?).
+   * Accepts either a JoinParams object or positional arguments:
+   * join(meetingUuid, rtmsStreamId, signature, serverUrls, timeout?).
    *
    * @param options Object containing join parameters (or the meeting UUID)
    * @returns true if the join operation succeeds
@@ -1687,8 +1707,7 @@ class Client extends nativeRtms.Client {
   /**
    * Select the media transport. Must be called before join().
    *
-   * `TransportProtocol.SRT` requires the 2026-11 (or newer) RTMS SDK; on
-   * platforms whose SDK lacks it (see `rtms.SdkFeatures.SRT`) this throws
+   * On platforms where `rtms.SdkFeatures.SRT` is 0, `TransportProtocol.SRT` throws
    * "not supported by the RTMS SDK on this platform". SRT cannot be combined
    * with setProxy().
    */
@@ -1703,7 +1722,7 @@ class Client extends nativeRtms.Client {
 
   /**
    * Select the SDK <-> server message format (`MessageFormat.JSON` default,
-   * or `MessageFormat.PROTOBUF` on the 2026-11 SDK). Must be called before join().
+   * or `MessageFormat.PROTOBUF`). Must be called before join().
    */
   setMessageFormat(format: number): boolean {
     Logger.debug('client', `Setting message format: ${format}`);
@@ -1724,7 +1743,7 @@ class Client extends nativeRtms.Client {
   }
 
   /**
-   * Register a callback for meeting chat messages (2026-11 SDK).
+   * Register a callback for meeting chat messages.
    *
    * Returns false (and logs a warning) when the RTMS SDK on this platform does
    * not deliver chat; the callback is stored but never fires.
@@ -1903,7 +1922,7 @@ class Client extends nativeRtms.Client {
 
   /**
    * Subscribe on behalf of a typed helper, with trace logging of the exact
-   * ids (helps diagnose subscriptions that never deliver events).
+   * ids.
    * @private
    */
   private autoSubscribe(helper: string, events: number[]): void {

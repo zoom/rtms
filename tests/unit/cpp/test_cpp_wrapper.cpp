@@ -23,6 +23,7 @@
 
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace rtms;
@@ -668,25 +669,99 @@ TEST_CASE("on_session_update fires with correct Session object", "[client][callb
     CHECK(received_sid == "my-session");
 }
 
-TEST_CASE("on_user_update fires with correct Participant object", "[client][callbacks]") {
+TEST_CASE("onUserUpdate fires once per participant in a participant event", "[client][callbacks]") {
     R _;
     Client c;
     c.join("u", "s", "sig", "url");
 
-    int received_op = -1;
-    int received_id = -1;
-    c.setOnUserUpdate([&](int op, const Participant& p) {
-        received_op = op;
-        received_id = p.id();
-    });
+    std::vector<std::tuple<int, int, std::string>> got;
+    c.setOnUserUpdate([&](int op, const Participant& p) { got.emplace_back(op, p.id(), p.name()); });
 
+    mock_trigger_event_ex(R"({"event_type":3,"participants":[{"user_id":16959488,"user_name":"Probe B"},)"
+                          R"({"user_id":16791552,"user_name":"Probe A"}],"timestamp":1796161143982})");
+    mock_trigger_event_ex(R"({"event_type":4,"participants":[{"user_id":16959488,"user_name":"Probe B"}],"timestamp":1})");
+
+    REQUIRE(got.size() == 3);
+    CHECK(got[0] == std::make_tuple((int)USER_JOIN, 16959488, std::string("Probe B")));
+    CHECK(got[1] == std::make_tuple((int)USER_JOIN, 16791552, std::string("Probe A")));
+    CHECK(got[2] == std::make_tuple((int)USER_LEAVE, 16959488, std::string("Probe B")));
+}
+
+TEST_CASE("onUserUpdate accepts protocol V2 event_code payloads (SRT/protobuf)", "[client][callbacks]") {
+    R _;
+    Client c;
+    c.join("u", "s", "sig", "url");
+    std::vector<std::pair<int, int>> got;
+    c.setOnUserUpdate([&](int op, const Participant& p) { got.emplace_back(op, p.id()); });
+    mock_trigger_event_ex(R"({"event_code":1001,"participants":[{"participant_uuid":"x","user_id":7,"user_name":"A"}],"timestamp":1})");
+    mock_trigger_event_ex(R"({"event_code":1002,"participants":[{"user_id":7}],"timestamp":2})");
+    // MEDIA_DATA_USER_INFO (code 4) is not PARTICIPANT_LEAVE (type 4).
+    mock_trigger_event_ex(R"({"event_code":4,"participants":[{"user_id":8,"user_name":"B"}]})");
+    // Protobuf: the SDK fills event_type with the V2 number too.
+    mock_trigger_event_ex(R"({"event_code":4,"event_type":4,"participants":[{"participant_uuid":"x","state":0,"user_id":8,"user_name":"B"}],"timestamp":3})");
+    mock_trigger_event_ex(R"({"event_code":1001,"event_type":1001,"participants":[{"state":0,"user_id":9,"user_name":"C"}],"timestamp":4})");
+    REQUIRE(got.size() == 3);
+    CHECK(got[2] == std::make_pair((int)USER_JOIN, 9));
+    CHECK(got[0] == std::make_pair((int)USER_JOIN, 7));
+    CHECK(got[1] == std::make_pair((int)USER_LEAVE, 7));
+}
+
+TEST_CASE("eventTypeForCode maps meeting event codes to event types", "[events]") {
+    CHECK(Client::eventTypeForCode((int)EVENT_CODE::MEDIA_CONNECTION_INTERRUPTED) == (int)EVENT_TYPE::MEDIA_CONNECTION_INTERRUPTED);
+    CHECK(Client::eventTypeForCode((int)EVENT_CODE::MEETING_PARTICIPANT_JOIN) == (int)EVENT_TYPE::PARTICIPANT_JOIN);
+    CHECK(Client::eventTypeForCode((int)EVENT_CODE::MEETING_PARTICIPANT_VIDEO_OFF) == (int)EVENT_TYPE::PARTICIPANT_VIDEO_OFF);
+    CHECK(Client::eventTypeForCode((int)EVENT_CODE::MEDIA_DATA_USER_INFO) == -1);
+    CHECK(Client::eventTypeForCode(1007) == -1);
+}
+
+TEST_CASE("onUserUpdate decodes escaped names", "[client][callbacks]") {
+    R _;
+    Client c;
+    c.join("u", "s", "sig", "url");
+    std::string name;
+    c.setOnUserUpdate([&](int, const Participant& p) { name = p.name(); });
+    mock_trigger_event_ex(R"({"event_type":3,"participants":[{"user_name":"A \"B\" Jos\u00e9 \ud83d\ude00","user_id":5}]})");
+    CHECK(name == "A \"B\" Jos\xc3\xa9 \xf0\x9f\x98\x80");
+}
+
+TEST_CASE("onUserUpdate ignores other events and malformed payloads", "[client][callbacks]") {
+    R _;
+    Client c;
+    c.join("u", "s", "sig", "url");
+    int calls = 0;
+    c.setOnUserUpdate([&](int, const Participant&) { ++calls; });
+    mock_trigger_event_ex(R"({"event_type":2,"user_id":1,"user_name":"A","timestamp":1})");
+    mock_trigger_event_ex(R"({"event_type":3,"participants":[{"user_id":1,"user_name":"A"})");
+    mock_trigger_event_ex(R"({"event_type":3,"participants":[{"user_id":"x"}]})");
+    mock_trigger_event_ex("not json");
+    CHECK(calls == 0);
+}
+
+TEST_CASE("The SDK's own user update does not reach onUserUpdate (no duplicates)", "[client][callbacks]") {
+    R _;
+    Client c;
+    c.join("u", "s", "sig", "url");
+    int calls = 0;
+    c.setOnUserUpdate([&](int, const Participant&) { ++calls; });
     participant_info pi;
     pi.participant_id   = 77;
     pi.participant_name = nullptr;
     mock_trigger_user_update(USER_JOIN, &pi);
+    CHECK(calls == 0);
+}
 
-    CHECK(received_op == USER_JOIN);
-    CHECK(received_id == 77);
+TEST_CASE("onEventEx still receives participant events when onUserUpdate is set", "[client][callbacks]") {
+    R _;
+    Client c;
+    c.join("u", "s", "sig", "url");
+    std::string raw;
+    int users = 0;
+    c.setOnEventEx([&](const std::string& s) { raw = s; });
+    c.setOnUserUpdate([&](int, const Participant&) { ++users; });
+    const std::string ev = R"({"event_type":3,"participants":[{"user_id":1,"user_name":"A"}]})";
+    mock_trigger_event_ex(ev);
+    CHECK(raw == ev);
+    CHECK(users == 1);
 }
 
 // ============================================================================
@@ -724,9 +799,32 @@ TEST_CASE("subscribeEvent after join confirm fires sdk immediately", "[client][e
     mock_trigger_join_confirm(0);
     g_mock_state.subscribe_calls = 0; // reset counter (was called for pending)
 
-    c.subscribeEvent({7});
+    c.subscribeEvent({5});
     CHECK(g_mock_state.subscribe_calls == 1);
-    CHECK(g_mock_state.last_subscribed_events[0] == 7);
+    CHECK(g_mock_state.last_subscribed_events[0] == 5);
+}
+
+TEST_CASE("Implicit events 1 and 7 are never sent in a subscription request", "[client][events]") {
+    R _;
+    Client c;
+    c.subscribeEvent({1, 2, 7, 3});
+    CHECK(c.pendingEvents() == std::vector<int>({2, 3}));
+    CHECK(c.subscribedEvents() == std::vector<int>({1, 7}));
+
+    c.join("u", "s", "sig", "url");
+    mock_trigger_join_confirm(0);
+    CHECK(g_mock_state.last_subscribed_events == std::vector<int>({2, 3}));
+
+    g_mock_state.subscribe_calls = 0;
+    c.subscribeEvent({7});
+    c.subscribeEvent({1});
+    CHECK(g_mock_state.subscribe_calls == 0);
+    CHECK(c.subscribedEvents() == std::vector<int>({1, 7, 2, 3}));
+
+    g_mock_state.unsubscribe_calls = 0;
+    c.unsubscribeEvent({7, 1});
+    CHECK(g_mock_state.unsubscribe_calls == 0);
+    CHECK(c.subscribedEvents() == std::vector<int>({2, 3}));
 }
 
 TEST_CASE("clearing callbacks during teardown does not subscribe or throw", "[client][events]") {

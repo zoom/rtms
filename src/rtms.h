@@ -14,7 +14,7 @@
 
 // ============================================================================
 // SDK API generation.
-// RTMS_SDK_HAS_OPTIONS=1 when built against the 2026-11 SDK (or newer), which
+// RTMS_SDK_HAS_OPTIONS=1 when built against an options-API SDK, which
 // adds rtms_sdk::set_option() (SRT transport, protobuf, application-layer
 // encryption), on_chat_data(), rtms_metadata::channel_id and per-target AI
 // interpreter user ids, and removes the 'ale' argument from config().
@@ -65,6 +65,7 @@ private:
 class Participant {
 public:
     explicit Participant(const participant_info& info);
+    Participant(int id, string name);
 
     int id() const;
     string name() const;
@@ -82,7 +83,7 @@ public:
     int toneId() const;
     string voiceId() const;
     string engine() const;
-    // Participants this target language applies to (2026-11 SDK; empty otherwise).
+    // Participants this target language applies to (options-API SDK; empty otherwise).
     const vector<uint32_t>& userIds() const;
 
 private:
@@ -101,7 +102,7 @@ public:
     uint64_t timestamp() const;
     int channelNum() const;
     int sampleRate() const;
-    // Voice-clone consent flag reported by the SDK (2026-11 SDK; 0 otherwise).
+    // Voice-clone consent flag reported by the SDK (options-API SDK; 0 otherwise).
     int voiceCloneConsent() const;
     const vector<AiTargetLanguage>& targets() const;
 
@@ -117,13 +118,12 @@ private:
 class Metadata {
 public:
     // Builds from SDK metadata. Pointer fields are read defensively (bounded and,
-    // on Linux, fault-safe) because some SDK builds pass partially initialized
-    // structs for some media types.
+    // on Linux, fault-safe).
     explicit Metadata(const rtms_metadata& metadata);
 
     string userName() const;
     int userId() const;
-    // ZCC channel identifier (2026-11 SDK). ZCC audio/transcript carry no
+    // ZCC channel identifier (options-API SDK). ZCC audio/transcript carry no
     // user id; use channelId() to attribute speech. Empty when not provided.
     string channelId() const;
     uint64_t startTs() const;
@@ -277,7 +277,7 @@ enum class EVENT_TYPE {
         USER_END                     = 11,
         USER_HOLD                    = 12,
         USER_UNHOLD                  = 13,
-        // Private chat group events (meeting chat, 2026-11 SDK). Declared after
+        // Private chat group events (meeting chat, options-API SDK). Declared after
         // the ZCC entries so existing name lookups by value are unchanged.
         CHAT_GROUP_CREATE               = 10,
         CHAT_GROUP_DELETE               = 11,
@@ -319,10 +319,10 @@ enum class ZCC_VOICE_EVENT_TYPE {
     QUEUE_WAITING                  = 34,
 };
 
-// EVENT_CODE — globally unique event codes (server RtmsEventCode, 2026-11 SDK).
-// Unlike EVENT_TYPE / ZCC_VOICE_EVENT_TYPE (legacy V1 numbering, unique only
-// within a product), codes are namespaced by range: common 0-999, meeting
-// 1000-1999, ZCC voice 2000-2999, Zoom Phone 3000-3999.
+// EVENT_CODE — globally unique event codes.
+// Unlike EVENT_TYPE / ZCC_VOICE_EVENT_TYPE (unique only within a product),
+// codes are namespaced by range: common 0-999, meeting 1000-1999, ZCC voice
+// 2000-2999, Zoom Phone 3000-3999.
 // ZCC: code = ZCC_VOICE_EVENT_TYPE value + 1992.
 enum class EVENT_CODE {
     UNDEFINED                                   = 0,
@@ -375,14 +375,14 @@ enum class EVENT_CODE {
     ZP_CALL_TRANSFER_COMPLETED                  = 3003,
 };
 
-// TRANSPORT_PROTOCOL — media/data transport (2026-11 SDK set_option).
+// TRANSPORT_PROTOCOL — media/data transport (set_option).
 // The SDK accepts only WEBSOCKET and SRT.
 enum class TRANSPORT_PROTOCOL {
     WEBSOCKET = 1,
     SRT       = 5,
 };
 
-// MESSAGE_FORMAT — SDK <-> server message encoding (2026-11 SDK set_option).
+// MESSAGE_FORMAT — SDK <-> server message encoding (set_option).
 enum class MESSAGE_FORMAT {
     JSON     = 1,
     PROTOBUF = 2,
@@ -760,8 +760,8 @@ public:
     void enableChat(bool enable);
 
     // ---- Connection options (must be set before join()) --------------------
-    // 2026-11 SDK: applied via rtms_sdk::set_option(). On older SDKs (e.g. the
-    // current darwin-arm64 build) only the default values are accepted;
+    // Applied via rtms_sdk::set_option(). On the darwin-arm64 SDK only the
+    // default values are accepted;
     // SRT/PROTOBUF throw RTMS_SDK_NOT_EXIST "not supported on this platform".
     // Application-layer encryption works on both SDK generations.
     void setTransportProtocol(int protocol);          // TRANSPORT_PROTOCOL
@@ -791,7 +791,7 @@ public:
     void setOnAudioData(AudioDataFn callback);
     void setOnVideoData(VideoDataFn callback);
     void setOnTranscriptData(TranscriptDataFn callback);
-    // Meeting chat messages (2026-11 SDK). Returns false and logs a warning
+    // Meeting chat messages (options-API SDK). Returns false and logs a warning
     // when the SDK does not support chat (callback is stored but never fires).
     bool setOnChatData(ChatDataFn callback);
     void setOnLeave(LeaveFn callback);
@@ -799,6 +799,17 @@ public:
 
     void subscribeEvent(const std::vector<int>& events);
     void unsubscribeEvent(const std::vector<int>& events);
+    // Events delivered without a subscription (FIRST_PACKET_TIMESTAMP,
+    // MEDIA_CONNECTION_INTERRUPTED). subscribeEvent accepts them and lists them
+    // as subscribed, but never sends them: the server rejects a whole request
+    // that includes them.
+    static bool isImplicitEvent(int event);
+    // Signalling protocol V2 (used by SRT and protobuf) identifies events by
+    // event_code instead of event_type. Returns the event_type for a meeting
+    // event code, or -1 when the code has no event_type equivalent.
+    static int eventTypeForCode(int code);
+    // The inverse: the protocol V2 event code for a meeting event type, or -1.
+    static int eventCodeForType(int type);
 
     // Event subscription introspection (diagnostics).
     std::vector<int> subscribedEvents() const;     // accepted by the SDK
@@ -841,6 +852,12 @@ public:
     void on_video_subscript_resp(int user_id, int status, std::string error) override;
 
 private:
+    // onUserUpdate: one call per participant in a participant join/leave event.
+    void deliverUserUpdates(const std::string& compact_str, const UserUpdateFn& callback);
+    // SRT and protobuf run on signalling protocol V2, which subscribes by
+    // event_code; V1 subscribes by event_type.
+    bool usesProtocolV2() const;
+    std::vector<int> wireEventIds(const std::vector<int>& events) const;
     mutable mutex mutex_;
     rtms_sdk* sdk_;
 
