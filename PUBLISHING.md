@@ -1512,7 +1512,7 @@ codesign --force --sign - lib/darwin-arm64/*.dylib
 ```
 
 **Linux glibc compatibility:**
-- Wheels require glibc 2.34+ (manylinux_2_34)
+- Wheels require glibc 2.34+ (manylinux_2_34), and so do the Node.js prebuilds (built on Debian 12; `scripts/check-linux-abi.js` fails CI if a prebuild needs more than glibc 2.34 / GLIBCXX 3.4.29)
 - This is required by the Zoom SDK (uses pthread symbols from glibc 2.34)
 - Supported: Ubuntu 22.04+, Debian 12+, RHEL 9+, Fedora 35+
 - Not supported: Ubuntu 20.04, Debian 11, RHEL 8, older distros

@@ -31,7 +31,7 @@ See [examples/](examples/) for complete guides and code samples.
 
 | Platform | Zoom RTMS SDK | Notes |
 |----------|---------------|-------|
-| linux-x64 | linux-1.0.6 (2026-11-05) | All features |
+| linux-x64 | linux-1.0.6 (2026-11-05) | All features. Needs glibc 2.34+ and, for Node.js, 22.20.0+ or 24.5.0+ |
 | darwin-arm64 | macos-1.0.4 | No SRT, protobuf, meeting chat, or ZCC `channelId` |
 
 On macOS, `setTransportProtocol(SRT)` and `setMessageFormat(PROTOBUF)` throw `"... is not supported by the RTMS SDK on this platform (darwin-arm64)"`. The chat callback never fires, and `metadata.channelId` is `""`. Application-layer encryption works on both platforms. Check support at runtime:
@@ -272,6 +272,10 @@ If you encounter issues some of these steps may help.
 - Use Node.js 22.20.0+, 24.5.0+ or 26
 - Use recommended version with `.nvmrc`: `nvm use` (Node.js 26 LTS)
 - Check version before installing: `node --version`
+
+**On Linux, `join()` throws `The RTMS SDK on Linux requires Node.js 22.20.0+ or 24.5.0+ (OpenSSL 3.5 or newer)`:** your Node.js uses an older OpenSSL (`node -p process.versions.openssl`). Upgrade Node.js. A Node.js from your distribution's packages may be linked to the system OpenSSL; use a build from [nodejs.org](https://nodejs.org/) or nvm instead.
+
+**On Linux, loading fails with ``version `GLIBC_2.xx' not found``:** the Linux prebuilds and the RTMS SDK need glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+, RHEL 9+, Fedora 35+).
 
 ### 2. Platform Support
 Verify you're using a supported platform (darwin-arm64 or linux-x64). If a feature throws `"... is not supported by the RTMS SDK on this platform"`, it needs the Linux RTMS SDK 2026-11. Check `rtms.SdkFeatures` (Node.js) or `rtms.SDK_FEATURES` (Python) and see [RTMS SDK Version per Platform](#rtms-sdk-version-per-platform).
