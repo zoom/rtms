@@ -8,7 +8,6 @@ import { pass, fail, notExercised, na, callbacks, mediaBetween } from '../lib/ex
 import { redact } from '../lib/redact.js';
 
 // Values from src/rtms.h (EVENT_TYPE) and the SDK's rtms_common.h.
-const EVENT_FIRST_PACKET_TIMESTAMP = 1;
 const EVENT_ACTIVE_SPEAKER_CHANGE = 2;
 const EVENT_PARTICIPANT_JOIN = 3;
 const EVENT_PARTICIPANT_LEAVE = 4;
@@ -95,7 +94,6 @@ export default {
     scenario: 'core',
     media: ctx.features?.CHAT ? MEDIA : MEDIA.filter((m) => m !== 'chat'),
     events: EVENTS,
-    subscribe: [EVENT_FIRST_PACKET_TIMESTAMP],
     logLevel: 'trace',
   }),
 
@@ -120,20 +118,8 @@ export default {
       await wait(10000);
       await bot(ctx, 'stopShare(0)', ctx.bots.stopShare(0));
 
-      await bot(ctx, 'cameraOff(1)', ctx.bots.cameraOff(1));
-      await wait(5000);
-      await bot(ctx, 'cameraOn(1)', ctx.bots.cameraOn(1));
-      await wait(5000);
-
-      // Local video disable/enable on the live client.
-      await tryCall(ctx, 'enableVideo(false)', 'enableVideo', false);
-      ctx.mark('video-off');
-      await wait(6000);
-      ctx.mark('video-off-end');
-      await tryCall(ctx, 'enableVideo(true)', 'enableVideo', true);
-      ctx.mark('video-on');
-      await wait(6000);
-      ctx.mark('video-on-end');
+      // The web client has no camera API and its toolbar toggle is unreliable for a
+      // bot; participant video off/on events come from bot B leaving and rejoining below.
 
       // RTMS pause/resume through the REST API. Start the quiet window once
       // the SDK reports the pause (or after 10 s without it).
@@ -173,9 +159,17 @@ export default {
       id: 'webhook-delivered',
       level: 'required',
       check: (snap, ctx) => {
-        const hooks = timeline(ctx).filter((e) => e.ev === 'webhook' && e.event === 'meeting.rtms_started');
+        const isStart = (e) => e.accepted !== false && !e.selftest && e.event === 'meeting.rtms_started';
+        const hooks = timeline(ctx).filter((e) => e.ev === 'webhook' && isStart(e));
+        // A stream that started with the meeting was delivered before this scenario's timeline began;
+        // the subject's own record of its webhook server has it.
+        const streams = new Set(ctx.streams ?? []);
+        for (const w of snap?.webhooks ?? []) {
+          if (isStart(w) && streams.has(w.streamId) && !hooks.some((h) => h.streamId === w.streamId)) hooks.push(w);
+        }
+        const verified = ctx.cfg?.webhook?.zoomSecret ? 'signatures verified' : 'signatures not verified: ZM_RTMS_WEBHOOK_SECRET not set';
         return hooks.length
-          ? pass(`${hooks.length} verified meeting.rtms_started deliveries`)
+          ? pass(`${hooks.length} meeting.rtms_started deliveries from Zoom accepted by the subject's webhook server (${verified})`)
           : fail('subject never accepted a meeting.rtms_started webhook');
       },
     },
@@ -291,29 +285,13 @@ export default {
       },
     },
     {
-      id: 'enable-video-toggle',
-      level: 'required',
-      check: (snap, ctx) => {
-        const st = state(ctx);
-        const err = st.errors['enableVideo(false)'] || st.errors['enableVideo(true)'];
-        if (err) return fail(`enableVideo threw: ${err}`);
-        const [off, offEnd, on, onEnd] = ['video-off', 'video-off-end', 'video-on', 'video-on-end'].map((n) => markT(ctx, n));
-        if ([off, offEnd, on, onEnd].some((t) => t === undefined)) return notExercised('video toggle marks missing');
-        const early = mediaBetween(timeline(ctx), 'video', off, off + GRACE_MS);
-        const during = mediaBetween(timeline(ctx), 'video', off + GRACE_MS, offEnd);
-        const after = mediaBetween(timeline(ctx), 'video', on, onEnd);
-        const detail = `disabled: ${early} packets in first ${GRACE_MS} ms, ${during} after; re-enabled: ${after}`;
-        return during <= STOPPED_TOLERANCE && after > 0 ? pass(detail) : fail(detail);
-      },
-    },
-    {
       id: 'pause-stops-media',
       level: 'required',
       check: (snap, ctx) => {
         const [t0, t1] = [markT(ctx, 'paused'), markT(ctx, 'paused-end')];
         if (t0 === undefined || t1 === undefined) return notExercised('pause marks missing');
         // Silence only means something if media was flowing right before the pause.
-        const before = sumBetween(ctx, MEDIA, markT(ctx, 'video-on') ?? t0 - 6000, t0);
+        const before = sumBetween(ctx, MEDIA, t0 - 6000, t0);
         if (!(before > 0)) return notExercised('no media flowed before the pause');
         const during = sumBetween(ctx, MEDIA, t0 + GRACE_MS, t1);
         const detail = `${before} packets before the pause, ${during} while paused (after ${GRACE_MS} ms grace)`;

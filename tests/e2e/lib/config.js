@@ -1,9 +1,7 @@
 // Probe configuration. Values come from the environment; `task e2e` loads
-// .env first and then .env.development (which overrides it), via
-// `node --env-file-if-exists=.env --env-file-if-exists=.env.development`.
+// .env first and then .env.test (which overrides it), via
+// `node --env-file-if-exists=.env --env-file-if-exists=.env.test`.
 // Never log a config object directly: use redact() with cfg.secrets.
-
-import { randomBytes } from 'node:crypto';
 
 const SUITES = {
   smoke: ['webhook-selftest', 'core'],
@@ -24,11 +22,10 @@ export function loadConfig(env = process.env) {
   const suite = (env.RTMS_E2E_SUITE || 'full').toLowerCase();
   if (!SUITES[suite]) throw new Error(`RTMS_E2E_SUITE must be one of ${Object.keys(SUITES).join(', ')} (got "${suite}")`);
 
-  // Secret used to sign webhooks forwarded to the language subjects. If the
-  // RTMS app's Secret Token is configured we reuse it (and verify Zoom's
-  // deliveries with it); otherwise a per-run secret keeps the hop verified.
+  // The RTMS app's Secret Token. The language subjects' own webhook servers
+  // verify Zoom's signatures with it; without it they accept deliveries
+  // unverified and the SDK warns, as for an app without a Secret Token.
   const zoomWebhookSecret = env.ZM_RTMS_WEBHOOK_SECRET || '';
-  const forwardSecret = zoomWebhookSecret || randomBytes(24).toString('hex');
 
   const cfg = {
     s2s: {
@@ -46,11 +43,11 @@ export function loadConfig(env = process.env) {
       secret: env.RTMS_E2E_SDK_SECRET || env.ZM_RTMS_SECRET || '',
       version: env.RTMS_E2E_SDK_VERSION || '6.10.5',
     },
+    // Where the subjects' webhook servers listen: the target of the developer's tunnel.
     webhook: {
       port: Number(env.ZM_RTMS_PORT || 8080),
       path: env.ZM_RTMS_PATH || '/',
-      zoomSecret: zoomWebhookSecret,     // '' => Zoom deliveries accepted unverified (warned)
-      forwardSecret,
+      zoomSecret: zoomWebhookSecret,     // '' => Zoom deliveries accepted unverified (the SDK warns)
     },
     run: {
       suite,
@@ -68,7 +65,7 @@ export function loadConfig(env = process.env) {
 
   cfg.secrets = [
     cfg.s2s.clientSecret, cfg.s2s.clientId, cfg.rtmsApp.clientSecret, cfg.sdk.secret,
-    cfg.webhook.zoomSecret, cfg.webhook.forwardSecret,
+    cfg.webhook.zoomSecret,
   ].filter((s) => s && s.length >= 6);
   return cfg;
 }
@@ -101,7 +98,7 @@ export function assertConfig(cfg, parts = Object.keys(NEEDS)) {
   }
   if (missing.length) {
     throw new Error(`Missing configuration: ${[...new Set(missing)].join(', ')}.\n` +
-      'Put probe settings in .env.development (see e2e/env.development.example); it overrides .env.');
+      'Put probe settings in .env.test (see tests/.env.test.example); it overrides .env.');
   }
 }
 

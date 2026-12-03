@@ -1,5 +1,5 @@
 /**
- * Unit tests for the live probe's shared helpers (e2e/lib/*.js).
+ * Unit tests for the live probe's shared helpers (tests/e2e/lib/*.js).
  *
  * The helpers are ES modules and this jest setup transforms to CommonJS, so
  * each check runs in a `node --input-type=module` child process (as in
@@ -12,7 +12,7 @@ const path = require('path');
 const { pathToFileURL } = require('url');
 
 const LIB = path.resolve(__dirname, '../../e2e/lib');
-const VECTORS_PATH = path.resolve(__dirname, '../fixtures/webhook_vectors.json');
+const VECTORS_PATH = path.resolve(__dirname, '../../fixtures/webhook_vectors.json');
 const VECTORS = JSON.parse(readFileSync(VECTORS_PATH, 'utf8'));
 
 const moduleUrl = (name) => JSON.stringify(pathToFileURL(path.join(LIB, name)).href);
@@ -41,7 +41,7 @@ function evalLib(body) {
   return JSON.parse(line.slice('__RESULT__'.length));
 }
 
-describe('e2e/lib/webhook.js', () => {
+describe('tests/e2e/lib/webhook.js', () => {
   test('sign() output verifies; wrong secret or modified body does not', () => {
     const r = evalLib(`
       const body = JSON.stringify({ event: 'meeting.rtms_started', payload: { rtms_stream_id: 'abc' } });
@@ -105,7 +105,7 @@ describe('e2e/lib/webhook.js', () => {
   });
 });
 
-describe('e2e/lib/redact.js', () => {
+describe('tests/e2e/lib/redact.js', () => {
   test('removes configured secrets and ignores short ones', () => {
     const r = evalLib(`
       out({
@@ -147,7 +147,7 @@ describe('e2e/lib/redact.js', () => {
   });
 });
 
-describe('e2e/lib/config.js', () => {
+describe('tests/e2e/lib/config.js', () => {
   test('defaults', () => {
     const r = evalLib(`
       const cfg = config.loadConfig({ ZM_RTMS_CLIENT: 'rtms-client-id', ZM_RTMS_SECRET: 'rtms-client-secret' });
@@ -159,17 +159,17 @@ describe('e2e/lib/config.js', () => {
     expect(cfg.run.langs).toEqual(['node', 'python']);
     expect(cfg.run.platforms).toEqual(['darwin', 'linux']);
     expect(cfg.run).toMatchObject({ bots: 2, headed: false, keepMeeting: false, timeoutScale: 1, skipBuild: false, outDir: 'test-results/e2e' });
-    expect(cfg.webhook).toMatchObject({ port: 8080, path: '/', zoomSecret: '' });
-    // No Secret Token: a random per-run forward secret keeps the forwarded hop signed.
-    expect(cfg.webhook.forwardSecret).toMatch(/^[0-9a-f]{48}$/);
+    // No Secret Token: the subjects' webhook servers run unverified, as an app without one would.
+    expect(cfg.webhook).toEqual({ port: 8080, path: '/', zoomSecret: '' });
     // Meeting SDK credentials fall back to the RTMS app.
     expect(cfg.sdk).toEqual({ key: 'rtms-client-id', secret: 'rtms-client-secret', version: '6.10.5' });
-    expect(cfg.secrets).toEqual(expect.arrayContaining(['rtms-client-secret', cfg.webhook.forwardSecret]));
+    expect(cfg.secrets).toEqual(expect.arrayContaining(['rtms-client-secret']));
   });
 
-  test('webhook Secret Token is reused as the forward secret', () => {
-    const r = evalLib(`out(config.loadConfig({ ZM_RTMS_WEBHOOK_SECRET: 'zoom-secret-token' }).webhook);`);
-    expect(r).toMatchObject({ zoomSecret: 'zoom-secret-token', forwardSecret: 'zoom-secret-token' });
+  test('webhook endpoint follows ZM_RTMS_PORT / ZM_RTMS_PATH and the Secret Token is a secret', () => {
+    const r = evalLib(`out(config.loadConfig({ ZM_RTMS_WEBHOOK_SECRET: 'zoom-secret-token', ZM_RTMS_PORT: '9090', ZM_RTMS_PATH: '/zoom' }));`);
+    expect(r.webhook).toEqual({ port: 9090, path: '/zoom', zoomSecret: 'zoom-secret-token' });
+    expect(r.secrets).toContain('zoom-secret-token');
   });
 
   test('suite selection and overrides', () => {
@@ -186,7 +186,7 @@ describe('e2e/lib/config.js', () => {
     expect(r.invalid).toMatch(/RTMS_E2E_SUITE must be one of smoke, full/);
   });
 
-  test('assertConfig() lists missing variables and points to .env.development', () => {
+  test('assertConfig() lists missing variables and points to .env.test', () => {
     const r = evalLib(`
       const errors = {};
       try { config.assertConfig(config.loadConfig({})); } catch (e) { errors.all = e.message; }
@@ -198,14 +198,14 @@ describe('e2e/lib/config.js', () => {
       'RTMS_E2E_HOST_USER', 'ZM_RTMS_CLIENT', 'ZM_RTMS_SECRET', 'RTMS_E2E_SDK_KEY', 'RTMS_E2E_SDK_SECRET']) {
       expect(r.all).toContain(name);
     }
-    expect(r.all).toContain('.env.development');
+    expect(r.all).toContain('.env.test');
     expect(r.none).toBeUndefined();
     expect(r.partial).not.toContain('RTMS_E2E_S2S_ACCOUNT_ID');
     expect(r.partial).toContain('RTMS_E2E_S2S_CLIENT_ID');
   });
 });
 
-describe('e2e/lib/protocol.js', () => {
+describe('tests/e2e/lib/protocol.js', () => {
   test('encode() writes one JSON line', () => {
     const r = evalLib(`out(protocol.encode({ id: 1, cmd: 'hello' }));`);
     expect(r).toBe('{"id":1,"cmd":"hello"}\n');
@@ -228,110 +228,252 @@ describe('e2e/lib/protocol.js', () => {
   });
 });
 
-describe('e2e/lib/receiver.js', () => {
-  // Posts unsigned deliveries (no ZM_RTMS_WEBHOOK_SECRET) to a receiver on an
-  // ephemeral loopback port and reports what it decided for each.
-  function runReceiver(steps) {
+describe('tests/e2e/lib/feed.js', () => {
+  // Feeds subject `webhook` events (as lib/subject.js delivers them) into a Feed
+  // and reports what it decided. `confirm` stands for GET /meetings/{uuid}.
+  function runFeed(steps) {
     return evalLib(`
-      const { Receiver } = await import(${moduleUrl('receiver.js')});
-      const cfg = { secrets: [], webhook: { port: 0, path: '/', zoomSecret: '', forwardSecret: 'fwd' } };
-      const r = new Receiver(cfg);
-      await r.start();
-      const post = async (event, payload) => {
-        const res = await fetch('http://127.0.0.1:' + r.port + '/', {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ event, payload }),
-        });
-        await res.arrayBuffer();
-        await r.queue;   // dispatch (and any uuid confirmation) has finished
-      };
-      const zoom = 'wss://rtms-sjc1.zoom.us:443';
-      const started = (uuid, stream, urls = zoom) => post('meeting.rtms_started',
-        { meeting_uuid: uuid, rtms_stream_id: stream, server_urls: urls });
-      const stopped = (uuid, stream) => post('meeting.rtms_stopped', { meeting_uuid: uuid, rtms_stream_id: stream });
-      const seen = () => r.history.map((h) => [h.event.split('.')[1], h.payload.meeting_uuid, h.streamId, h.ours]);
-      try {
-        ${steps}
-      } finally {
-        await r.stop();
-      }
+      const { Feed } = await import(${moduleUrl('feed.js')});
+      const feed = new Feed({ secrets: [] });
+      let rt = 1000;
+      const deliver = (fields) => feed.ingest({ ev: 'webhook', accepted: true, rt: rt++, ...fields }, 'node-darwin');
+      const started = (uuid, stream, bodyHash = 'h1', extra = {}) =>
+        deliver({ event: 'meeting.rtms_started', meeting_uuid: uuid, streamId: stream, bodyHash, action: 'join', ...extra });
+      const stopped = (uuid, stream, stop_reason = 1) =>
+        deliver({ event: 'meeting.rtms_stopped', meeting_uuid: uuid, streamId: stream, stop_reason });
+      const seen = () => feed.history.map((h) => [h.event.split('.')[1], h.meetingUuid, h.streamId, h.ours]);
+      ${steps}
     `);
   }
 
-  test('zoomServerUrls() accepts only wss:// on Zoom hosts', () => {
-    const r = evalLib(`
-      const { zoomServerUrls } = await import(${moduleUrl('receiver.js')});
-      out([
-        zoomServerUrls('wss://rtms.zoom.us'),
-        zoomServerUrls('wss://a.zoom.us:443,wss://b.zoomgov.com'),
-        zoomServerUrls('wss://zoom.us.evil.example'),
-        zoomServerUrls('ws://rtms.zoom.us'),
-        zoomServerUrls('wss://rtms.zoom.us,wss://evil.example'),
-        zoomServerUrls(''),
-      ]);
-    `);
-    expect(r).toEqual([true, true, false, false, false, false]);
-  });
-
-  test('a known uuid is never replaced by another meeting\'s rtms_started', () => {
-    const r = runReceiver(`
-      r.setMeeting({ id: 123, uuid: 'ours' });
-      r.expectStart();
+  test("a known uuid is never replaced by another meeting's rtms_started", () => {
+    const r = runFeed(`
+      feed.setMeeting({ id: 123, uuid: 'ours' });
+      feed.expectStart();
       await started('ours', 's1');
-      await started('other', 's2');   // learning stopped once our start arrived
-      r.expectStart();
-      await started('stranger', 's3'); // uuid known and no confirm(): not adopted
-      out({ seen: seen(), uuids: [...r.meetingUuids] });
+      await started('other', 's2');     // learning stopped once our start arrived
+      feed.expectStart();
+      await started('stranger', 's3');  // no confirm(): unknown uuids are never adopted
+      out({ seen: seen(), identity: feed.identity() });
     `);
     expect(r.seen).toEqual([
       ['rtms_started', 'ours', 's1', true],
       ['rtms_started', 'other', 's2', false],
       ['rtms_started', 'stranger', 's3', false],
     ]);
-    expect(r.uuids).toEqual(['ours']);
+    expect(r.identity).toEqual({ id: '123', uuids: ['ours'] });
   });
 
-  test('an unknown live uuid is adopted only when confirm() says it is this meeting', () => {
-    const r = runReceiver(`
+  test('an unknown live uuid is adopted only when confirm() says it is this meeting, within the window', () => {
+    const r = runFeed(`
       const asked = [];
-      r.setMeeting({ id: 123, uuid: 'scheduled', confirm: async (uuid) => { asked.push(uuid); return uuid === 'live'; } });
-      r.expectStart();
-      await started('foreign', 's1');
-      await started('live', 's2');
-      await started('later', 's3');    // learning ended with the adoption
-      out({ seen: seen(), asked, uuids: [...r.meetingUuids].sort() });
+      const identities = [];
+      feed.on('meeting', (m) => identities.push(m.uuids.slice().sort()));
+      feed.setMeeting({ id: 123, uuid: 'scheduled', confirm: async (uuid) => { asked.push(uuid); return uuid === 'live'; } });
+      await started('foreign', 's1');   // expectStart() not called: no lookup
+      feed.expectStart();
+      await started('foreign', 's2');
+      await started('live', 's3');
+      await started('later', 's4');     // learning ended with the adoption
+      feed.expectStart({ windowMs: -1 });
+      await started('expired', 's5');   // window already over
+      out({ seen: seen().map((x) => x[3]), asked, identities });
     `);
     expect(r.asked).toEqual(['foreign', 'live']);
-    expect(r.seen.map((s) => s[3])).toEqual([false, true, false]);
-    expect(r.uuids).toEqual(['live', 'scheduled']);
+    expect(r.seen).toEqual([false, false, true, false, false]);
+    expect(r.identities).toEqual([['scheduled'], ['live', 'scheduled']]);
   });
 
-  test('retries are dropped, failovers forwarded, and a stopped stream id may start again', () => {
-    const r = runReceiver(`
-      r.setMeeting({ id: 123, uuid: 'ours' });
-      await started('ours', 's1');
-      await started('ours', 's1');                       // exact retry
-      await started('ours', 's1', 'wss://b.zoom.us');    // new body: failover
+  test('meeting_id matches without a uuid; addMeetingUuid() adopts earlier deliveries', () => {
+    const r = runFeed(`
+      feed.setMeeting({ id: 123 });
+      await deliver({ event: 'meeting.rtms_started', meeting_id: 123, meeting_uuid: 'u0', streamId: 's0', bodyHash: 'a' });
+      await started('u1', 's1', 'b', { action: 'held', reason: "not this run's meeting" });
+      const reemitted = [];
+      feed.on('event', (rec) => reemitted.push([rec.streamId, rec.ours, rec.action]));
+      feed.addMeetingUuid('u1');
+      out({ seen: seen().map((x) => x[3]), reemitted, current: feed.currentStream()?.streamId });
+    `);
+    expect(r.seen).toEqual([true, true]);
+    expect(r.reemitted).toEqual([['s1', true, 'held']]);
+    expect(r.current).toBe('s1');
+  });
+
+  test('retries and failovers are classified; a stopped stream id may start again', () => {
+    const r = runFeed(`
+      feed.setMeeting({ id: 123, uuid: 'ours' });
+      await started('ours', 's1', 'h1');
+      await started('ours', 's1', 'h1');   // same body: retry
+      await started('ours', 's1', 'h2');   // new body: failover
+      await started('ours', 's1', 'h2');   // the failover body again: retry
+      const running = feed.isRunning('s1');
       await stopped('ours', 's1');
-      await started('ours', 's1');                       // reused id after stop
-      out({ seen: seen(), duplicates: r.duplicates.map((d) => d.kind) });
+      const afterStop = feed.currentStream();
+      await started('ours', 's1', 'h1');   // reused id after stop: a new start
+      out({ duplicates: feed.duplicates.map((d) => d.kind), running, afterStop, current: feed.currentStream()?.streamId });
     `);
-    expect(r.duplicates).toEqual(['retry', 'failover']);
-    expect(r.seen).toEqual([
-      ['rtms_started', 'ours', 's1', true],
-      ['rtms_started', 'ours', 's1', true],
-      ['rtms_stopped', 'ours', 's1', true],
-      ['rtms_started', 'ours', 's1', true],
-    ]);
+    expect(r.duplicates).toEqual(['retry', 'failover', 'retry']);
+    expect(r.running).toBe(true);
+    expect(r.afterStop).toBeNull();
+    expect(r.current).toBe('s1');
   });
 
-  test('unverified rtms_started pointing at a non-Zoom server is refused', () => {
-    const r = runReceiver(`
-      r.setMeeting({ id: 123, uuid: 'ours' });
-      await started('ours', 's1', 'wss://attacker.example');
-      out({ seen: seen(), host: r.host });
+  test('currentStream() is the latest start without a stop; other meetings do not count', () => {
+    const r = runFeed(`
+      feed.setMeeting({ id: 123, uuid: 'ours' });
+      await started('ours', 'a');
+      await started('ours', 'b');
+      await started('other', 'c');
+      const both = feed.currentStream()?.streamId;
+      await stopped('other', 'b');       // another meeting's stop does not stop ours
+      const still = feed.currentStream()?.streamId;
+      await stopped('ours', 'b');
+      const left = feed.currentStream()?.streamId;
+      feed.clearRunning();
+      out({ both, still, left, none: feed.currentStream() });
     `);
-    expect(r.seen).toEqual([['rtms_started', 'ours', 's1', false]]);
-    expect(r.host).toBe('127.0.0.1');
+    expect(r).toEqual({ both: 'b', still: 'b', left: 'a', none: null });
+  });
+
+  test('waitFor() sees earlier records with since, later arrivals, and times out', () => {
+    const r = runFeed(`
+      feed.setMeeting({ id: 123, uuid: 'ours' });
+      await started('ours', 's1');
+      const early = await feed.waitFor((x) => x.event === 'meeting.rtms_started' && x.ours, 50, 'start', { since: 0 });
+      const later = feed.waitFor((x) => x.event === 'meeting.rtms_stopped', 1000, 'stop');
+      await stopped('ours', 's1', 6);
+      const stop = await later;
+      let timeout;
+      try { await feed.waitFor(() => false, 10, 'nothing'); } catch (e) { timeout = e.message; }
+      out({ early: early.streamId, stop: [stop.streamId, stop.stopReason], timeout });
+    `);
+    expect(r.early).toBe('s1');
+    expect(r.stop).toEqual(['s1', 6]);
+    expect(r.timeout).toMatch(/timed out .* waiting for nothing/);
+  });
+
+  test('rejected deliveries are listed separately; selftest traffic is ignored', () => {
+    const r = runFeed(`
+      feed.setMeeting({ id: 123, uuid: 'ours' });
+      await feed.ingest({ ev: 'webhook', accepted: false, status: 401, reason: 'mismatch', rt: 5 }, 'python-linux');
+      await feed.ingest({ ev: 'webhook', accepted: false, status: 401, reason: 'mismatch', selftest: true, rt: 6 });
+      await feed.ingest({ ev: 'webhook', accepted: true, event: 'probe.selftest', selftest: true, rt: 7 });
+      out({ rejected: feed.rejected.map((x) => [x.status, x.reason, x.source]), history: feed.history.length });
+    `);
+    expect(r.rejected).toEqual([[401, 'mismatch', 'python-linux']]);
+    expect(r.history).toBe(0);
+  });
+});
+
+describe('tests/e2e/lib/meeting-state.js', () => {
+  function runState(steps) {
+    return evalLib(`
+      const { MeetingState, utcTime } = await import(${moduleUrl('meeting-state.js')});
+      const st = new MeetingState();
+      ${steps}
+    `);
+  }
+
+  test('nothing counts as an end before the host started the meeting', () => {
+    const r = runState(`
+      const before = st.noteLeave(6);
+      st.hostStarted(Date.UTC(2026, 11, 2, 23, 22, 9));
+      const other = st.noteLeave(1);
+      const leave = st.noteLeave(6, { t: Date.UTC(2026, 11, 2, 23, 23, 27), source: 'node-darwin SDK client' });
+      const again = st.noteStopped({ ours: true, event: 'meeting.rtms_stopped', stopReason: 6 });
+      out({ before, other, leave, again, early: st.endedEarly, message: st.message(), time: utcTime(Date.UTC(2026, 0, 1, 1, 2, 3)) });
+    `);
+    expect(r).toMatchObject({ before: false, other: false, leave: true, again: false, early: true, time: '01:02:03 UTC' });
+    expect(r.message).toBe('meeting ended at 23:23:27 UTC (onLeave reason 6 MEETING_ENDED in the node-darwin SDK client); ' +
+      'the host ended or left the meeting');
+  });
+
+  test('rtms_stopped stop_reason 6 and REST code 3000 mark the end; a deliberate end is not early', () => {
+    const r = runState(`
+      st.hostStarted();
+      const foreign = st.noteStopped({ ours: false, event: 'meeting.rtms_stopped', stopReason: 6 });
+      const stop = st.noteStopped({ ours: true, event: 'meeting.rtms_stopped', stopReason: 6, receivedAt: 0 });
+      const rest = new MeetingState();
+      rest.hostStarted();
+      const api = rest.noteApiError({ name: 'MeetingEndedError', action: 'pause', zoomMessage: 'Meeting has not started.', at: 0 });
+      const plain = new MeetingState();
+      plain.hostStarted();
+      const otherError = plain.noteApiError(new Error('HTTP 500'));
+      const deliberate = new MeetingState();
+      deliberate.hostStarted();
+      deliberate.expectEnd();
+      deliberate.noteLeave(6);
+      const early = await Promise.race([deliberate.whenEndedEarly().then(() => 'early'), new Promise((r) => setTimeout(() => r('none'), 20))]);
+      out({ foreign, stop, stopMsg: st.ended.reason, api, apiMsg: rest.ended.reason, otherError, deliberateEnded: !!deliberate.ended,
+        deliberateEarly: deliberate.endedEarly, early });
+    `);
+    expect(r).toMatchObject({ foreign: false, stop: true, api: true, otherError: false, deliberateEnded: true,
+      deliberateEarly: false, early: 'none' });
+    expect(r.stopMsg).toBe('meeting.rtms_stopped stop_reason 6 MEETING_ENDED');
+    expect(r.apiMsg).toBe('REST RTMS pause answered code 3000 "Meeting has not started."');
+  });
+});
+
+describe('tests/e2e/lib/zoom-api.js errors', () => {
+  test('code 3000 after the start reads as an ended meeting, without start_url advice', () => {
+    const r = evalLib(`
+      const { ZoomApiError, MeetingEndedError } = await import(${moduleUrl('zoom-api.js')});
+      const cause = new ZoomApiError({ status: 400, code: 3000, message: 'Meeting has not started.',
+        path: '/live_meetings/123/rtms_app/status', method: 'PATCH' });
+      const ended = new MeetingEndedError({ meetingId: 123, action: 'stop', cause });
+      out({ before: cause.message, ended: ended.message, name: ended.name, code: ended.code, action: ended.action });
+    `);
+    expect(r.before).toMatch(/open the start_url/);
+    expect(r.ended).toMatch(/^meeting 123 has ended: Zoom answered PATCH \/live_meetings\/123\/rtms_app\/status with HTTP 400, code 3000/);
+    expect(r.ended).not.toMatch(/start_url/);
+    expect(r).toMatchObject({ name: 'MeetingEndedError', code: 3000, action: 'stop' });
+  });
+});
+
+describe('tests/e2e/lib/runner.js missingStartDetail()', () => {
+  function detail(steps) {
+    return evalLib(`
+      const { Feed } = await import(${moduleUrl('feed.js')});
+      const { missingStartDetail } = await import(${moduleUrl('runner.js')});
+      const cfg = { secrets: [], webhook: { port: 8080, path: '/', zoomSecret: 'x' } };
+      const feed = new Feed(cfg);
+      feed.setMeeting({ id: 123, uuid: 'ours' });
+      ${steps}
+      out(missingStartDetail(feed, cfg, 0, 90000));
+    `);
+  }
+
+  test('a delivery rejected for its signature names ZM_RTMS_WEBHOOK_SECRET', () => {
+    const r = detail(`await feed.ingest({ ev: 'webhook', accepted: false, status: 401, reason: 'mismatch', rt: 1 }, 'node-darwin');`);
+    expect(r).toMatch(/^Zoom delivered 1 webhook\(s\) but the SDK webhook server rejected them with 401: the signature did not match ZM_RTMS_WEBHOOK_SECRET/);
+  });
+
+  test('another meeting, other events, or nothing at all', () => {
+    const foreign = detail(`await feed.ingest({ ev: 'webhook', accepted: true, event: 'meeting.rtms_started', meeting_uuid: 'x', streamId: 's', rt: 1 });`);
+    const other = detail(`await feed.ingest({ ev: 'webhook', accepted: true, event: 'meeting.rtms_stopped', meeting_uuid: 'ours', streamId: 's', rt: 1 });`);
+    const nothing = detail('');
+    expect(foreign).toMatch(/none confirmed to be meeting 123/);
+    expect(other).toMatch(/webhooks arrived \(meeting\.rtms_stopped\) but no meeting\.rtms_started for this meeting within 90 s/);
+    expect(nothing).toMatch(/nothing arrived within 90 s: .*localhost:8080\//);
+  });
+});
+
+describe('tests/e2e/lib/subject.js binaryFormat()', () => {
+  test('tells Mach-O and ELF addons apart (stale cross-platform builds are refused)', () => {
+    const r = evalLib(`
+      const { binaryFormat } = await import(${moduleUrl('subject.js')});
+      const { mkdtempSync, writeFileSync } = await import('node:fs');
+      const { join } = await import('node:path');
+      const { tmpdir } = await import('node:os');
+      const dir = mkdtempSync(join(tmpdir(), 'rtms-e2e-'));
+      const file = (name, bytes) => { const p = join(dir, name); writeFileSync(p, Buffer.from(bytes)); return p; };
+      out({
+        elf: binaryFormat(file('elf', [0x7f, 0x45, 0x4c, 0x46, 2, 1])),
+        macho: binaryFormat(file('macho', [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00])),
+        other: binaryFormat(file('text', [0x23, 0x21, 0x2f, 0x62])),
+        missing: binaryFormat(join(dir, 'missing.node')),
+      });
+    `);
+    expect(r).toEqual({ elf: 'ELF', macho: 'Mach-O', other: null, missing: null });
   });
 });

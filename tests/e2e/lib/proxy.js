@@ -16,6 +16,7 @@ export class ConnectProxy {
     this.server = null;
     this.port = null;
     this.tunnels = new Set();
+    this.seq = 0;
     this.stalled = false;
     this.stallTimer = null;
     this.host = process.env.RTMS_E2E_PROXY_HOST || DEFAULT_HOST;
@@ -78,6 +79,26 @@ export class ConnectProxy {
     if (!this.port) throw new Error('proxy is not started (call proxy.start() first)');
     const host = platform === 'linux' ? 'host.docker.internal' : '127.0.0.1';
     return `http://${host}:${this.port}`;
+  }
+
+  // Live tunnel targets, oldest first.
+  liveTargets() {
+    return [...this.tunnels].sort((a, b) => a.seq - b.seq).map((t) => t.target);
+  }
+
+  // Destroy every live tunnel except the oldest one, which is the signaling
+  // connection: the SDK opens signaling first and the media connections only
+  // after the signaling handshake. Returns { dropped, kept }.
+  dropAllButOldest() {
+    const live = [...this.tunnels].sort((a, b) => a.seq - b.seq);
+    const [keep, ...drop] = live;
+    for (const t of drop) {
+      t.client.destroy();
+      t.upstream.destroy();
+      this.tunnels.delete(t);
+    }
+    this.log(`dropped ${drop.length} tunnel(s), kept the oldest (${keep ? keep.target : 'none'})`);
+    return { dropped: drop.length, kept: keep?.target ?? null };
   }
 
   // Destroy every live tunnel; returns how many were dropped.
@@ -146,12 +167,13 @@ export class ConnectProxy {
     }
 
     const upstream = net.connect({ host, port });
-    const tunnel = { client, upstream, target };
+    const tunnel = { client, upstream, target, seq: 0 };
     client.on('error', () => {});
 
     upstream.once('connect', () => {
       this.total += 1;
       this.targets.push(target);
+      tunnel.seq = ++this.seq;
       this.tunnels.add(tunnel);
       client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head?.length) {

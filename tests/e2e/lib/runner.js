@@ -1,5 +1,5 @@
 // Orchestrates a probe run: meeting setup, builds, subjects × scenarios,
-// expectations, cleanup and the report. See e2e/PROTOCOL.md.
+// expectations, cleanup and the report. See tests/e2e/PROTOCOL.md.
 
 import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync } from 'node:fs';
@@ -7,23 +7,43 @@ import { join, resolve, delimiter } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertConfig } from './config.js';
 import { redact } from './redact.js';
-import { Receiver } from './receiver.js';
+import { Feed } from './feed.js';
+import { MeetingState, MeetingEndedEarly } from './meeting-state.js';
+import { ZoomApi } from './zoom-api.js';
+import { startHost, HOST_HELP } from './host.js';
 import { ConnectProxy } from './proxy.js';
 import { Subject, ROOT } from './subject.js';
 import { evaluate } from './expect.js';
 import { writeReport } from './report.js';
 
-const SCENARIO_DIR = join(ROOT, 'e2e', 'scenarios');
-const SUBJECT_PORTS = { node: 18081, python: 18082 };
+const SCENARIO_DIR = join(ROOT, 'tests', 'e2e', 'scenarios');
 const PLATFORM_ORDER = { darwin: 0, linux: 1 };
 const LANGS = ['node', 'python'];
 const DRIVE_TIMEOUT_MS = 10 * 60_000;
 const HOST_START_TIMEOUT_MS = 3 * 60_000;
+const AUTO_START_WAIT_MS = 20_000;   // after the host started: does RTMS start with the meeting?
+const LEARN_AFTER_START_MS = 120_000;
 const STARTED_TIMEOUT_MS = 90_000;
+// A start sent right after a stop is occasionally accepted (204) without a
+// meeting.rtms_started ever arriving, so leave a gap after each stop.
+const START_AFTER_STOP_MS = 2_000;
 const JOIN_TIMEOUT_MS = 60_000;
 const STOP_WAIT_MS = 20_000;
+const MEDIA_WAIT_MS = 45_000;
+const SESSION_UPDATE_WAIT_MS = 15_000;
+const SESSION_EVENT_PAUSE = 3;   // SESSION_PAUSE
+const SESSION_EVENT_RESUME = 4;  // SESSION_RESUME
 const LAST_SCENARIO = 'end-meeting';
 const BOT_METHODS = ['ensureJoined', 'leave', 'rejoin', 'sendChat', 'startShare', 'stopShare', 'cameraOff', 'cameraOn'];
+export const WAITING_ROOM_MESSAGE = 'the meeting was created with the waiting room on (account or group setting ' +
+  'enforces it): turn off Waiting Room for the host user';
+
+// What the first subject is prepared with before the host starts the meeting:
+// if RTMS starts with the meeting, it joins that stream as an app would.
+const STANDBY_SPEC = { scenario: 'auto-start', media: ['audio'], events: ['joinConfirm', 'leave', 'sessionUpdate'], logLevel: 'debug' };
+const PREFLIGHT_SPEC = {
+  scenario: 'preflight', media: ['audio', 'video', 'transcript'], events: ['joinConfirm', 'leave', 'sessionUpdate'], logLevel: 'debug',
+};
 
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) return reject(signal.reason ?? new Error('aborted'));
@@ -35,6 +55,7 @@ const sleep = (ms, signal) => new Promise((resolve, reject) => {
 });
 
 const message = (err) => (err?.message ?? String(err));
+const isStart = (r) => r.event === 'meeting.rtms_started' && r.ours;
 
 function once(fn) {
   let promise = null;
@@ -58,7 +79,7 @@ export async function loadScenarios(names) {
     }
     const mod = await import(pathToFileURL(join(SCENARIO_DIR, `${name}.js`)).href);
     const scenario = mod.default;
-    if (!scenario || typeof scenario !== 'object') throw new Error(`e2e/scenarios/${name}.js has no default export`);
+    if (!scenario || typeof scenario !== 'object') throw new Error(`tests/e2e/scenarios/${name}.js has no default export`);
     if (typeof scenario.drive !== 'function') throw new Error(`scenario ${name}: drive(ctx) is missing`);
     if (!Array.isArray(scenario.expectations)) throw new Error(`scenario ${name}: expectations must be an array`);
     scenarios.push({ ...scenario, name: scenario.name || name });
@@ -150,25 +171,19 @@ function lazyBots(factory) {
   return facade;
 }
 
-// `overrides` ({ ZoomApi, startHost, HOST_HELP, botsModule }) replaces the live
-// modules, so the runner and scenarios can be exercised offline against fakes.
-async function loadMeetingModules(overrides = null) {
-  if (overrides) return { HOST_HELP: '', botsError: 'no bots module given', ...overrides };
-  const [zoomApi, host] = await Promise.all([import('./zoom-api.js'), import('./host.js')]);
-  let botsModule = null;
-  let botsError = null;
+// bots.js needs Playwright; offline runs (webhook-selftest only) work without it.
+async function loadBotsModule() {
   try {
-    botsModule = await import('./bots.js');
+    return { botsModule: await import('./bots.js'), botsError: null };
   } catch (err) {
-    botsError = message(err);
+    return { botsModule: null, botsError: message(err) };
   }
-  return { ZoomApi: zoomApi.ZoomApi, startHost: host.startHost, HOST_HELP: host.HOST_HELP, botsModule, botsError };
 }
 
 function makeBots(mods, cfg, meeting, outDir, log) {
-  if (!mods.botsModule) throw new Error(`e2e/lib/bots.js could not be loaded: ${mods.botsError}`);
+  if (!mods?.botsModule) throw new Error(`tests/e2e/lib/bots.js could not be loaded: ${mods?.botsError}`);
   const Bots = mods.botsModule.Bots ?? mods.botsModule.default;
-  if (typeof Bots !== 'function') throw new Error('e2e/lib/bots.js does not export class Bots');
+  if (typeof Bots !== 'function') throw new Error('tests/e2e/lib/bots.js does not export class Bots');
   return new Bots(cfg, { meeting, log, outDir: join(outDir, 'bots') });
 }
 
@@ -234,18 +249,29 @@ async function sweepPendingMeetings(cfg, api, log) {
   }
 }
 
-// Point the receiver at a meeting; it may confirm unknown uuids through REST.
-function watchMeeting(receiver, api, meeting) {
-  const confirm = typeof api.getMeetingByUuid === 'function'
-    ? async (uuid) => String((await api.getMeetingByUuid(uuid))?.id) === String(meeting.id)
-    : undefined;
-  receiver.setMeeting({ id: meeting.id, uuid: meeting.raw?.uuid, confirm });
+// --- the live meeting ------------------------------------------------------------
+
+// Point the feed at a meeting; it confirms unknown uuids through REST.
+function watchMeeting(feed, api, meeting) {
+  feed.setMeeting({
+    id: meeting.id,
+    uuid: meeting.raw?.uuid,
+    confirm: async (uuid) => String((await api.getMeetingByUuid(uuid))?.id) === String(meeting.id),
+  });
+}
+
+// Read the meeting back: an account or group setting can keep the waiting room
+// on although the probe asked for waiting_room: false.
+async function checkWaitingRoom(api, meeting) {
+  const readBack = await api.getMeeting(meeting.id);
+  const on = readBack?.settings?.waiting_room === true;
+  return { ok: !on, detail: on ? WAITING_ROOM_MESSAGE : 'settings.waiting_room is false' };
 }
 
 // Open the start_url in the desktop client and wait until Zoom reports the
 // meeting as started, printing HOST_HELP while waiting.
-async function startMeetingAsHost({ api, mods, meeting, cfg, log }) {
-  await mods.startHost(meeting.startUrl, { log, secrets: cfg.secrets });
+async function startMeetingAsHost({ api, meeting, cfg, log }) {
+  await startHost(meeting.startUrl, { log, secrets: cfg.secrets });
   let helped = false;
   let lastStatusLog = 0;
   const live = await api.waitForStarted(meeting.id, {
@@ -254,7 +280,7 @@ async function startMeetingAsHost({ api, mods, meeting, cfg, log }) {
     onWait: ({ status, elapsedMs }) => {
       if (!helped && elapsedMs > 15_000) {
         helped = true;
-        log(`waiting for the host to start the meeting (status "${status}")\n${mods.HOST_HELP}`);
+        log(`waiting for the host to start the meeting (status "${status}")\n${HOST_HELP}`);
       } else if (elapsedMs - lastStatusLog > 30_000) {
         lastStatusLog = elapsedMs;
         log(`still waiting for the meeting to start (status "${status}", ${Math.round(elapsedMs / 1000)} s)`);
@@ -265,9 +291,120 @@ async function startMeetingAsHost({ api, mods, meeting, cfg, log }) {
   return live;
 }
 
+function signatureNote(cfg) {
+  return cfg.webhook.zoomSecret
+    ? 'signature verified by the SDK webhook server'
+    : 'signature NOT verified (ZM_RTMS_WEBHOOK_SECRET not set)';
+}
+
+const REJECT_REASONS = {
+  mismatch: 'the signature did not match ZM_RTMS_WEBHOOK_SECRET (set it to the RTMS app\'s Secret Token)',
+  'stale-timestamp': 'x-zm-request-timestamp was outside the allowed window (check this computer\'s clock)',
+  'missing-headers': 'the request had no x-zm-signature / x-zm-request-timestamp headers (something between Zoom and the probe removed them)',
+};
+
+// Why no meeting.rtms_started for this meeting arrived since `since`.
+export function missingStartDetail(feed, cfg, since, waitedMs) {
+  const rejected = feed.rejected.filter((r) => r.receivedAt >= since);
+  if (rejected.length) {
+    const reasons = [...new Set(rejected.map((r) => r.reason || 'unknown'))];
+    return `Zoom delivered ${rejected.length} webhook(s) but the SDK webhook server rejected them with 401: ` +
+      reasons.map((r) => REJECT_REASONS[r] || r).join('; ');
+  }
+  const seen = feed.history.filter((r) => r.receivedAt >= since);
+  const foreign = seen.filter((r) => r.event === 'meeting.rtms_started' && !r.ours);
+  if (foreign.length) {
+    return `${foreign.length} meeting.rtms_started arrived, none confirmed to be meeting ${feed.meetingId} ` +
+      '(another meeting of the RTMS app, or GET /meetings/{uuid} failed)';
+  }
+  if (seen.length) {
+    return `webhooks arrived (${[...new Set(seen.map((r) => r.event))].join(', ')}) but no meeting.rtms_started ` +
+      `for this meeting within ${Math.round(waitedMs / 1000)} s`;
+  }
+  return `nothing arrived within ${Math.round(waitedMs / 1000)} s: check that the RTMS app's event subscription ` +
+    `(meeting.rtms_started/stopped) points at your tunnel and that it forwards to localhost:${cfg.webhook.port}${cfg.webhook.path}`;
+}
+
+// Connects the feed, the meeting state and the active subject (one at a time
+// holds the webhook port).
+class Live {
+  constructor({ feed, meetingState, log }) {
+    this.feed = feed;
+    this.meetingState = meetingState;
+    this.log = log;
+    this.subject = null;
+    feed.on('meeting', () => { this.pushIdentity(); });
+    feed.on('event', (record) => {
+      meetingState.noteStopped(record);
+      this.#joinHeld(record);
+    });
+    meetingState.on('ended', (ended) => {
+      feed.clearRunning();
+      if (!ended.expected) log(`${meetingState.message()}`);
+    });
+  }
+
+  async use(subject) {
+    this.subject = subject;
+    this.feed.attach(subject);
+    subject.on('message', (e) => {
+      if (e.ev === 'cb' && e.name === 'leave') {
+        this.meetingState.noteLeave(e.args?.[0], { t: e.rt, source: `${subject.label} SDK client` });
+      }
+    });
+    await this.pushIdentity();
+  }
+
+  // Send this meeting's identity (id and known uuids) to the active subject.
+  async pushIdentity() {
+    const subject = this.subject;
+    const meeting = this.feed.identity();
+    if (!subject || subject.exited || !meeting) return;
+    await subject.request('meeting', { meeting }).catch((err) => this.log(`${subject.label}: meeting update failed: ${message(err)}`));
+  }
+
+  // The subject kept an rtms_started it could not match yet; the feed has now
+  // confirmed it is this meeting's: ask the subject to join it.
+  async #joinHeld(record) {
+    const subject = this.subject;
+    if (!isStart(record) || record.action !== 'held' || record.joinRequested || !subject || subject.exited) return;
+    if (record.source !== subject.label || !this.feed.isRunning(record.streamId)) return;
+    record.joinRequested = true;
+    await this.pushIdentity();
+    try {
+      await subject.request('join', { streamId: record.streamId });
+      this.log(`${subject.label}: joining stream ${record.streamId} (its rtms_started was confirmed to be this meeting)`);
+    } catch (err) {
+      this.log(`${subject.label}: did not join stored stream ${record.streamId}: ${message(err)}`);
+    }
+  }
+}
+
+// REST stop of a running stream; waits (best-effort) for rtms_stopped and the subject's leave.
+async function stopRunningStream({ api, meeting, feed, meetingState, subject, streamId, timeouts, log }) {
+  const since = Date.now();
+  try {
+    await api.rtmsStatus(meeting.id, 'stop', meeting.hostId);
+  } catch (err) {
+    meetingState.noteApiError(err);
+    if (Number(err.code) === 13277 && streamId) feed.forgetStream(streamId);   // it had already stopped
+    throw err;
+  }
+  const [stopped, left] = await Promise.all([
+    feed.waitFor((r) => r.event === 'meeting.rtms_stopped' && r.ours && (!streamId || r.streamId === streamId),
+      timeouts(STOP_WAIT_MS), 'meeting.rtms_stopped', { since })
+      .catch((err) => { log(message(err)); return null; }),
+    subject
+      ? subject.waitFor((e) => e.ev === 'cb' && e.name === 'leave', timeouts(STOP_WAIT_MS), 'leave callback', { since })
+        .catch((err) => { log(message(err)); return null; })
+      : null,
+  ]);
+  return { streamId, stopped, left };
+}
+
 // --- runAll ------------------------------------------------------------------
 
-export async function runAll(cfg, { log = (m) => console.error(m), outDir, runId = String(Date.now()), modules } = {}) {
+export async function runAll(cfg, { log = (m) => console.error(m), outDir, runId = String(Date.now()) } = {}) {
   const startedAt = Date.now();
   const fileLog = log.file ?? (() => {});
   const scale = cfg.run.timeoutScale || 1;
@@ -278,7 +415,10 @@ export async function runAll(cfg, { log = (m) => console.error(m), outDir, runId
   const results = [];
   const subjects = [];        // environment summary per subject
   const runNotes = {};
-  const res = { receiver: null, api: null, meeting: null, meetingEnded: false, bots: null, proxy: null, subject: null, pendingFile: null };
+  const feed = new Feed(cfg, { log });
+  const meetingState = new MeetingState();
+  const live = new Live({ feed, meetingState, log });
+  const res = { feed, meetingState, live, api: null, meeting: null, meetingEnded: false, bots: null, proxy: null, subject: null, pendingFile: null };
   let crash = null;
 
   const cleanup = once(async () => {
@@ -286,15 +426,12 @@ export async function runAll(cfg, { log = (m) => console.error(m), outDir, runId
     res.subject = null;
     await closeBots(res.bots, log);
     if (res.proxy) await res.proxy.stop().catch(() => {});
-    if (res.receiver) {
-      res.receiver.setForwardTarget(null);
-      await res.receiver.stop().catch(() => {});
-    }
     if (res.api && res.meeting) {
       if (cfg.run.keepMeeting) {
         log(`RTMS_E2E_KEEP_MEETING: leaving meeting ${res.meeting.id} running`);
       } else {
-        if (!res.meetingEnded) {
+        if (!res.meetingEnded && !meetingState.ended) {
+          meetingState.expectEnd();
           await res.api.endMeeting(res.meeting.id).then(
             (ended) => log(ended ? `ended meeting ${res.meeting.id}` : `meeting ${res.meeting.id} was not running`),
             (err) => log(`endMeeting failed: ${message(err)}`));
@@ -311,6 +448,7 @@ export async function runAll(cfg, { log = (m) => console.error(m), outDir, runId
 
   const finish = once(async () => {
     await cleanup();
+    if (meetingState.endedEarly) runNotes.meetingEnded = meetingState.message();
     return writeReport({ cfg, runId, outDir, startedAt, results, subjects, meeting: res.meeting, crash, notes: runNotes });
   });
 
@@ -318,6 +456,51 @@ export async function runAll(cfg, { log = (m) => console.error(m), outDir, runId
     crash ??= `interrupted by ${signal}`;
     await finish();
   });
+
+  // Create the meeting and have the host start it while a subject holds the
+  // webhook port, so a stream that starts with the meeting is seen and joined.
+  // The first live scenario's spec is prepared before the host starts the
+  // meeting, so a stream that starts with the meeting is joined as that
+  // scenario needs and the scenario uses it instead of starting another.
+  const setupMeeting = async (subject, botsMods, firstLive, combo) => {
+    res.meeting = await res.api.createMeeting({ topic: `RTMS probe ${runId}` });
+    res.pendingFile = recordPendingMeeting(cfg, runId, res.meeting);
+    log(`created meeting ${res.meeting.id}`);
+    const room = await checkWaitingRoom(res.api, res.meeting);
+    if (!room.ok) throw new Error(room.detail);
+    watchMeeting(feed, res.api, res.meeting);
+    let firstSpec = null;
+    try {
+      firstSpec = firstLive?.spec ? firstLive.spec({ cfg, ...combo, features: subject.features, subject }) : null;
+    } catch (err) {
+      log(`[${firstLive.name}] spec() failed before the meeting: ${message(err)}; preparing a standby client`);
+    }
+    await subject.request('prepare', { spec: firstSpec ?? STANDBY_SPEC, meeting: feed.identity() });
+
+    const opened = Date.now();
+    feed.expectStart({ windowMs: timeouts(HOST_START_TIMEOUT_MS + LEARN_AFTER_START_MS) });
+    const liveMeeting = await startMeetingAsHost({ api: res.api, meeting: res.meeting, cfg, log });
+    meetingState.hostStarted();
+    feed.addMeetingUuid(liveMeeting?.uuid);
+
+    const auto = await feed.waitFor(isStart, timeouts(AUTO_START_WAIT_MS), 'an RTMS stream started with the meeting',
+      { since: opened }).catch(() => null);
+    if (auto) {
+      runNotes.autoStart = { streamId: auto.streamId, secondsAfterStartUrl: Math.round((auto.receivedAt - opened) / 1000), subject: auto.action };
+      if (firstSpec) {
+        res.adoptable = { streamId: auto.streamId, scenario: firstLive.name, since: opened };
+        log(`RTMS auto-started with the meeting (stream ${auto.streamId}); ${firstLive.name} uses it`);
+      } else {
+        log(`RTMS auto-started with the meeting (stream ${auto.streamId}); the first scenario starts its own stream`);
+      }
+    } else {
+      log(`no RTMS stream started with the meeting within ${Math.round(timeouts(AUTO_START_WAIT_MS) / 1000)} s; ` +
+        'scenarios start streams through the REST API');
+    }
+    // Started on demand by the proxy scenario, so it only listens while needed.
+    res.proxy = new ConnectProxy({ log });
+    res.bots = lazyBots(() => makeBots(botsMods, cfg, res.meeting, outDir, log));
+  };
 
   try {
     const scenarios = await loadScenarios(cfg.run.scenarios);
@@ -327,35 +510,29 @@ export async function runAll(cfg, { log = (m) => console.error(m), outDir, runId
     log(`run ${runId}: scenarios ${scenarios.map((s) => s.name).join(', ')} · ` +
       `langs ${langs.join(', ')} · platforms ${platforms.join(', ')}`);
 
-    let mods = null;
+    let botsMods = null;
     if (needsMeeting) {
       assertConfig(cfg, ['zoomApi', 'rtms', 'bots']);
-      mods = await loadMeetingModules(modules);
-      res.receiver = new Receiver(cfg, { log });
-      await res.receiver.start();
-      res.api = new mods.ZoomApi(cfg, { log });
+      res.api = new ZoomApi(cfg, { log });
+      await res.api.token();
       await sweepPendingMeetings(cfg, res.api, log);
-      res.meeting = await res.api.createMeeting({ topic: `RTMS probe ${runId}` });
-      res.pendingFile = recordPendingMeeting(cfg, runId, res.meeting);
-      log(`created meeting ${res.meeting.id}`);
-      watchMeeting(res.receiver, res.api, res.meeting);
-      const live = await startMeetingAsHost({ api: res.api, mods, meeting: res.meeting, cfg, log });
-      res.receiver.addMeetingUuid(live?.uuid);
-      // Started on demand by the proxy scenario, so it only listens while needed.
-      res.proxy = new ConnectProxy({ log });
-      res.bots = lazyBots(() => makeBots(mods, cfg, res.meeting, outDir, log));
+      botsMods = await loadBotsModule();
+    }
+
+    // Latest code every run: darwin bindings are built here (before any subject
+    // starts, and before the meeting); Linux subjects build inside their container.
+    const buildFailed = { darwin: {}, linux: {} };
+    if (cfg.run.skipBuild) {
+      log('RTMS_E2E_SKIP_BUILD: reusing build/Release, dist/py and the .venv install (each subject still checks its platform)');
+    } else if (platforms.includes('darwin')) {
+      log('building darwin bindings (output in run.log)');
+      buildFailed.darwin = await buildDarwin(langs, { fileLog, log });
     }
 
     const combos = platforms.flatMap((platform) => langs.map((lang) => ({ platform, lang })));
     const lastCombo = combos[combos.length - 1];
 
     for (const platform of platforms) {
-      let buildFailed = {};
-      if (platform === 'darwin' && !cfg.run.skipBuild) {
-        log('building darwin bindings (output in run.log)');
-        buildFailed = await buildDarwin(langs, { fileLog, log });
-      }
-
       for (const lang of langs) {
         const combo = { lang, platform };
         const isLast = lastCombo.lang === lang && lastCombo.platform === platform;
@@ -363,16 +540,22 @@ export async function runAll(cfg, { log = (m) => console.error(m), outDir, runId
           scenario: scenario.name, lang, platform, expectations: [], marks: [], notes: {}, streams: [], durationMs: 0, ...fields,
         });
 
-        if (buildFailed[lang]) {
+        const failedBuild = buildFailed[platform][lang];
+        if (failedBuild) {
           log(`${lang}/${platform}: build failed; skipping its scenarios`);
-          subjects.push({ ...combo, error: `build failed: ${buildFailed[lang]}` });
-          for (const s of scenarios) record(s, { status: 'ERROR', error: `build failed: ${buildFailed[lang].split('\n')[0]}` });
+          subjects.push({ ...combo, error: `build failed: ${failedBuild}` });
+          for (const s of scenarios) record(s, { status: 'ERROR', error: `build failed: ${failedBuild.split('\n')[0]}` });
           continue;
         }
 
-        const spawnSubject = () => Subject.spawn(cfg, {
-          lang, platform, port: SUBJECT_PORTS[lang], logDir, log, skipBuild: cfg.run.skipBuild,
-        });
+        // Every subject listens on the tunnel's port; they run one at a time.
+        const spawnSubject = async () => {
+          const subject = await Subject.spawn(cfg, {
+            lang, platform, port: cfg.webhook.port, logDir, log, skipBuild: cfg.run.skipBuild,
+          });
+          await live.use(subject);
+          return subject;
+        };
         try {
           res.subject = await spawnSubject();
           subjects.push({ ...combo, version: res.subject.info?.version, features: res.subject.features,
@@ -383,17 +566,25 @@ export async function runAll(cfg, { log = (m) => console.error(m), outDir, runId
           for (const s of scenarios) record(s, { status: 'ERROR', error: `subject failed to start: ${message(err).split('\n')[0]}` });
           continue;
         }
-        res.receiver?.setForwardTarget(res.subject.port);
         res.restartSubject = async () => {
-          res.receiver?.setForwardTarget(null);
           await res.subject.close().catch((err) => log(`subject close failed: ${message(err)}`));
           res.subject = await spawnSubject();
-          res.receiver?.setForwardTarget(res.subject.port);
         };
+
+        // Fails the run before any scenario (e.g. the waiting room is enforced).
+        if (needsMeeting && !res.meeting) {
+          const firstLive = scenarios.find((s) => !s.offline && s.name !== LAST_SCENARIO &&
+            (!s.appliesTo || s.appliesTo({ ...combo, features: res.subject.features }) === true));
+          await setupMeeting(res.subject, botsMods, firstLive, combo);
+        }
 
         for (const scenario of scenarios) {
           if (scenario.name === LAST_SCENARIO && !isLast) {
             record(scenario, { status: 'N/A', reason: 'meeting ended once at the end of the run' });
+            continue;
+          }
+          if (!scenario.offline && meetingState.endedEarly) {
+            record(scenario, { status: 'ERROR', error: meetingState.message() });
             continue;
           }
           if (!scenario.offline && res.meetingEnded) {
@@ -428,7 +619,6 @@ export async function runAll(cfg, { log = (m) => console.error(m), outDir, runId
           log(`■ ${scenario.name} · ${lang}/${platform}: ${summarize(result)} (${Math.round(result.durationMs / 1000)} s)`);
         }
 
-        res.receiver?.setForwardTarget(null);
         await res.subject.close().catch((err) => log(`subject close failed: ${message(err)}`));
         res.subject = null;
       }
@@ -452,7 +642,7 @@ function summarize(result) {
 // --- one scenario on one subject ---------------------------------------------
 
 async function runScenario({ scenario, combo, cfg, res, timeouts, log }) {
-  const { receiver, api, meeting } = res;
+  const { feed, meetingState, api, meeting } = res;
   // ctx.restartSubject() can replace the subject mid-scenario: always use res.subject.
   const subject = () => res.subject;
   const t0 = Date.now();
@@ -461,14 +651,34 @@ async function runScenario({ scenario, combo, cfg, res, timeouts, log }) {
   const streams = [];
   const abort = new AbortController();
   let rtmsRunning = false;
+  let lastStopAt = 0;
   let currentStream = null;
+  let adopted = null;   // the stream RTMS started with the meeting, if this scenario uses it
 
   const rtmsAction = async (action) => {
     if (!api || !meeting) throw new Error('no meeting in this run (offline scenario)');
-    if (action === 'start') receiver.expectStart();
-    const out = await api.rtmsStatus(meeting.id, action, meeting.hostId);
-    if (action === 'start' || action === 'resume') rtmsRunning = true;
-    if (action === 'stop') rtmsRunning = false;
+    if (meetingState.endedEarly) throw new MeetingEndedEarly(meetingState);
+    if (action === 'start') feed.expectStart();
+    try {
+      const out = await api.rtmsStatus(meeting.id, action, meeting.hostId);
+      if (action === 'start' || action === 'resume') rtmsRunning = true;
+      if (action === 'stop') {
+        rtmsRunning = false;
+        lastStopAt = Date.now();
+      }
+      return out;
+    } catch (err) {
+      meetingState.noteApiError(err);
+      throw err;
+    }
+  };
+
+  const stopStreamId = async (streamId) => {
+    if (!api || !meeting) throw new Error('no meeting in this run (offline scenario)');
+    if (meetingState.endedEarly) throw new MeetingEndedEarly(meetingState);
+    const out = await stopRunningStream({ api, meeting, feed, meetingState, subject: subject(), streamId, timeouts, log });
+    rtmsRunning = false;
+    lastStopAt = Date.now();
     return out;
   };
 
@@ -480,7 +690,7 @@ async function runScenario({ scenario, combo, cfg, res, timeouts, log }) {
     meeting: meeting ? { id: meeting.id, hostId: meeting.hostId, password: meeting.password, topic: meeting.topic } : null,
     timeouts,
     get subject() { return subject(); },
-    receiver,
+    feed,
     zoom: api,
     proxy: res.proxy,
     bots: res.bots,
@@ -488,42 +698,80 @@ async function runScenario({ scenario, combo, cfg, res, timeouts, log }) {
     notes,
     signal: abort.signal,
     get stream() { return currentStream; },
+    get streams() { return [...streams]; },   // every stream id this scenario used
     rtms: {
       start: () => rtmsAction('start'),
       pause: () => rtmsAction('pause'),
       resume: () => rtmsAction('resume'),
       stop: () => rtmsAction('stop'),
     },
+    // Never waits for a second rtms_started while a stream runs: a running one is stopped first.
     async startStream({ expectJoin = true } = {}) {
-      const since = Date.now();
+      if (adopted && feed.currentStream()?.streamId === adopted.streamId) {
+        const record = feed.currentStream();
+        currentStream = adopted.streamId;
+        streams.push(currentStream);
+        adopted = null;
+        if (expectJoin) {
+          // joinConfirm happened before this scenario's timeline began: read it from the subject.
+          const snap = await subject().snapshot();
+          const reasons = (snap?.callbacks?.joinConfirm ?? []).map((a) => a?.[0]);
+          if (!reasons.length) throw new Error(`the subject has no joinConfirm for the stream that started with the meeting`);
+        }
+        return { streamId: currentStream, record, adopted: true };
+      }
+      adopted = null;
+      const running = feed.currentStream();
+      if (running) {
+        log(`[${scenario.name}] stream ${running.streamId} is still running; stopping it before starting a new one`);
+        try {
+          await stopStreamId(running.streamId);
+        } catch (err) {
+          if (Number(err.code) !== 13277) throw err;
+          log(`[${scenario.name}] stream ${running.streamId} had already stopped`);   // forgotten by stopRunningStream
+        }
+      }
+      const settle = lastStopAt + START_AFTER_STOP_MS - Date.now();
+      if (settle > 0) await new Promise((r) => setTimeout(r, settle));
+      let since = Date.now();
       await rtmsAction('start');
-      const started = await receiver.waitFor(
-        (r) => r.event === 'meeting.rtms_started' && r.ours && r.receivedAt >= since,
-        timeouts(STARTED_TIMEOUT_MS), 'meeting.rtms_started webhook (check the tunnel and event subscription)',
-        { since });  // the webhook can arrive before the REST call returns
+      const waitMs = timeouts(STARTED_TIMEOUT_MS);
+      let started;
+      try {
+        // The webhook can arrive before the REST call returns.
+        started = await feed.waitFor(isStart, waitMs, 'meeting.rtms_started', { since });
+      } catch {
+        // Accepted but never started: stop whatever Zoom holds and start once more.
+        log(`[${scenario.name}] no meeting.rtms_started ${Math.round(waitMs / 1000)} s after an accepted start; ` +
+          'stopping and starting again');
+        try {
+          await rtmsAction('stop');
+        } catch (err) {
+          log(`[${scenario.name}] stop before the retry: ${message(err)}`);
+        }
+        await new Promise((r) => setTimeout(r, START_AFTER_STOP_MS));
+        since = Date.now();
+        await rtmsAction('start');
+        try {
+          started = await feed.waitFor(isStart, waitMs, 'meeting.rtms_started', { since });
+        } catch {
+          throw new Error(`no meeting.rtms_started for this meeting: ${missingStartDetail(feed, cfg, since, waitMs)}`);
+        }
+      }
       currentStream = started.streamId;
       streams.push(currentStream);
-      const status = await started.forwarded;
-      if (status !== 200) log(`subject webhook answered ${status ?? started.forwardError ?? 'nothing'} for rtms_started`);
       if (expectJoin) {
         await subject().waitFor((e) => e.ev === 'cb' && e.name === 'joinConfirm', timeouts(JOIN_TIMEOUT_MS),
-          'joinConfirm callback', { since });
+          `joinConfirm callback (the subject ${started.action === 'held' ? `kept the start: ${started.reason}` : 'joined on delivery'})`,
+          { since });
       }
-      return { streamId: currentStream, payload: started.payload, forwardStatus: status };
+      return { streamId: currentStream, record: started };
     },
     async stopStream() {
-      const since = Date.now();
-      const streamId = currentStream;
-      await rtmsAction('stop');
+      const streamId = currentStream ?? feed.currentStream()?.streamId ?? null;
       currentStream = null;
-      const [stopped] = await Promise.all([
-        receiver.waitFor((r) => r.event === 'meeting.rtms_stopped' && r.ours && (!streamId || r.streamId === streamId),
-          timeouts(STOP_WAIT_MS), 'meeting.rtms_stopped', { since })
-          .catch((err) => { log(message(err)); return null; }),
-        subject().waitFor((e) => e.ev === 'cb' && e.name === 'leave', timeouts(STOP_WAIT_MS), 'leave callback', { since })
-          .catch((err) => { log(message(err)); return null; }),
-      ]);
-      return { streamId, stopped: stopped?.payload ?? null };
+      const { stopped } = await stopStreamId(streamId);
+      return { streamId, stopped: stopped ? { stop_reason: stopped.stopReason, streamId: stopped.streamId } : null };
     },
     // Replace a crashed or hung subject with a fresh process (its timeline starts empty).
     async restartSubject() {
@@ -532,7 +780,10 @@ async function runScenario({ scenario, combo, cfg, res, timeouts, log }) {
     },
     async endMeeting() {
       if (!api || !meeting) throw new Error('no meeting in this run');
+      // A deliberate end: its leave(6) / rtms_stopped(6) are expected.
+      meetingState.expectEnd();
       const ended = await api.endMeeting(meeting.id);
+      meetingState.markEnded({ reason: 'ended through the REST API by the end-meeting scenario', source: 'probe' });
       res.meetingEnded = true;
       rtmsRunning = false;
       currentStream = null;
@@ -556,15 +807,34 @@ async function runScenario({ scenario, combo, cfg, res, timeouts, log }) {
     subject().resetTimeline();
     res.proxy?.resetStats();
     res.proxy?.unstall();
-    await subject().request('reset');
-    const spec = scenario.spec ? scenario.spec(ctx) : undefined;
-    if (spec) await subject().request('prepare', { spec });
+    const adopt = res.adoptable && res.adoptable.scenario === scenario.name &&
+      feed.currentStream()?.streamId === res.adoptable.streamId ? res.adoptable : null;
+    if (!scenario.offline || adopt) res.adoptable = null;
+    if (scenario.offline && res.adoptable) {
+      // Leave the client that joined the stream with the meeting for the live scenario that uses it.
+      log(`[${scenario.name}] keeping the subject's joined client for ${res.adoptable.scenario}`);
+    } else if (adopt) {
+      // The subject joined this stream with this scenario's spec when RTMS started with the meeting.
+      adopted = adopt;
+      log(`[${scenario.name}] using the stream RTMS started with the meeting (${adopt.streamId})`);
+    } else {
+      await subject().request('reset');
+      const spec = scenario.spec ? scenario.spec(ctx) : undefined;
+      if (spec) await subject().request('prepare', { spec, meeting: feed.identity() });
+    }
 
     const limit = timeouts(scenario.timeoutMs ?? DRIVE_TIMEOUT_MS);
     let timer;
+    // A meeting that ends under a live scenario stops its drive right away.
+    const endedEarly = scenario.offline ? new Promise(() => {}) : meetingState.whenEndedEarly().then(() => {
+      const err = new MeetingEndedEarly(meetingState);
+      abort.abort(err);
+      throw err;
+    });
     try {
       await Promise.race([
         Promise.resolve().then(() => scenario.drive(ctx)),
+        endedEarly,
         new Promise((_, reject) => {
           timer = setTimeout(() => {
             const err = new Error(`drive timed out after ${Math.round(limit / 1000)} s`);
@@ -577,8 +847,9 @@ async function runScenario({ scenario, combo, cfg, res, timeouts, log }) {
       clearTimeout(timer);
     }
   } catch (err) {
-    expectations.push({ id: 'drive', level: 'required', status: 'FAIL', detail: redact(message(err), cfg.secrets) });
-    log(`[${scenario.name}] drive failed: ${message(err)}`);
+    const detail = meetingState.endedEarly && !scenario.offline ? meetingState.message() : message(err);
+    expectations.push({ id: 'drive', level: 'required', status: 'FAIL', detail: redact(detail, cfg.secrets) });
+    log(`[${scenario.name}] drive failed: ${detail}`);
   }
 
   try {
@@ -588,8 +859,10 @@ async function runScenario({ scenario, combo, cfg, res, timeouts, log }) {
   }
   expectations.push(...evaluate(scenario, snap, ctx).map((e) => ({ ...e, detail: redact(e.detail, cfg.secrets) })));
 
-  // Leave no stream running for the next scenario.
-  if (rtmsRunning && !res.meetingEnded) {
+  // Leave no stream running for the next scenario, except the one that started
+  // with the meeting and is reserved for the scenario that uses it.
+  const reserved = res.adoptable && feed.currentStream()?.streamId === res.adoptable.streamId;
+  if ((rtmsRunning || feed.currentStream()) && !reserved && !res.meetingEnded && !meetingState.ended) {
     try {
       await ctx.stopStream();
     } catch (err) {
@@ -639,9 +912,12 @@ function installSignalHandlers(log, onSignal) {
 
 // --- preflight ---------------------------------------------------------------
 
+const SKIPPED = Symbol('skipped');
+
 // Check each live assumption once and print a capability table.
 export async function preflight(cfg, { log = (m) => console.error(m), outDir, runId = String(Date.now()),
-  print = (s) => process.stdout.write(`${s}\n`), modules } = {}) {
+  print = (s) => process.stdout.write(`${s}\n`) } = {}) {
+  const scale = cfg.run.timeoutScale || 1;
   const rows = [];
   const row = (step, status, detail = '') => {
     const r = { step, status, detail: redact(String(detail), cfg.secrets) };
@@ -649,18 +925,56 @@ export async function preflight(cfg, { log = (m) => console.error(m), outDir, ru
     log(`preflight: ${step}: ${status}${detail ? ` (${r.detail.split('\n')[0]})` : ''}`);
     return r;
   };
-  const res = { receiver: null, api: null, meeting: null, bots: null, pendingFile: null };
-  let meetingStarted = false;
+  const feed = new Feed(cfg, { log });
+  const meetingState = new MeetingState();
+  const live = new Live({ feed, meetingState, log });
+  const res = { api: null, meeting: null, bots: null, pendingFile: null, subject: null };
+  let sdkJoined = false;
+
+  meetingState.on('ended', (ended) => {
+    if (!ended.expected) row('meeting ended early', 'FAIL', `${meetingState.message()}; the live checks after that were skipped`);
+  });
+  // Rows of a live step: nothing more is recorded once the meeting ended under it.
+  const lrow = (step, status, detail) => (meetingState.endedEarly ? null : row(step, status, detail));
+  // A FAIL row, unless the error says the meeting ended (then the step is skipped).
+  const failOrEnded = (step, err) => {
+    meetingState.noteApiError(err);
+    if (meetingState.endedEarly) throw err;
+    lrow(step, 'FAIL', message(err));
+  };
+  // A live step: SKIP once the meeting has ended; cut short when it ends meanwhile.
+  const liveStep = async (step, fn) => {
+    if (meetingState.ended) {
+      row(step, 'SKIP', meetingState.message());
+      return SKIPPED;
+    }
+    const ended = meetingState.whenEndedEarly().then(() => { throw new MeetingEndedEarly(meetingState); });
+    try {
+      return await Promise.race([Promise.resolve().then(fn), ended]);
+    } catch (err) {
+      meetingState.noteApiError(err);
+      if (meetingState.ended) {
+        row(step, 'SKIP', meetingState.message());
+        return SKIPPED;
+      }
+      throw err;
+    }
+  };
+  const rtms = (action) => {
+    if (action === 'start') feed.expectStart();
+    return res.api.rtmsStatus(res.meeting.id, action, res.meeting.hostId);
+  };
 
   const cleanup = once(async () => {
     await closeBots(res.bots, log);
-    if (res.receiver) await res.receiver.stop().catch(() => {});
+    if (res.subject) await res.subject.close().catch((err) => log(`subject close failed: ${message(err)}`));
     if (res.api && res.meeting) {
       if (cfg.run.keepMeeting) {
         row('cleanup', 'SKIP', `RTMS_E2E_KEEP_MEETING: meeting ${res.meeting.id} left running`);
         return;
       }
       try {
+        meetingState.expectEnd();
         await res.api.endMeeting(res.meeting.id);
         await res.api.deleteMeeting(res.meeting.id);
         forgetPendingMeeting(res.pendingFile);
@@ -688,24 +1002,12 @@ export async function preflight(cfg, { log = (m) => console.error(m), outDir, ru
       }
     }
     row('config: webhook secret', cfg.webhook.zoomSecret ? 'OK' : 'WARN',
-      cfg.webhook.zoomSecret ? 'Zoom signatures will be verified'
-        : 'ZM_RTMS_WEBHOOK_SECRET not set: Zoom deliveries accepted unverified');
+      cfg.webhook.zoomSecret ? 'ZM_RTMS_WEBHOOK_SECRET set: the SDK webhook server verifies Zoom signatures'
+        : 'ZM_RTMS_WEBHOOK_SECRET not set: the SDK webhook server accepts deliveries unverified (and warns)');
     if (!configOk) return done();
 
-    const mods = await loadMeetingModules(modules);
-
-    // 2. Receiver
-    try {
-      res.receiver = new Receiver(cfg, { log });
-      await res.receiver.start();
-      row('webhook receiver', 'OK', `listening on :${res.receiver.port}${res.receiver.path}`);
-    } catch (err) {
-      row('webhook receiver', 'FAIL', message(err));
-      return done();
-    }
-
-    // 3. Token and meeting
-    res.api = new mods.ZoomApi(cfg, { log });
+    // 2. Token
+    res.api = new ZoomApi(cfg, { log });
     try {
       await res.api.token();
       row('S2S OAuth token', 'OK');
@@ -714,84 +1016,170 @@ export async function preflight(cfg, { log = (m) => console.error(m), outDir, ru
       return done();
     }
     await sweepPendingMeetings(cfg, res.api, log);
+    const botsMods = await loadBotsModule();
+
+    // 3. The SDK client, whose own webhook server is the endpoint behind the tunnel.
+    // Built from the current code and started before the meeting, so a stream
+    // that starts with the meeting is delivered to it.
+    const clientStep = 'SDK client + webhook server (node/darwin)';
+    try {
+      if (!cfg.run.skipBuild) {
+        const failed = await buildDarwin(['node'], { fileLog: log.file ?? (() => {}), log });
+        if (failed.node) throw new Error(`task build:js failed: ${failed.node.split('\n')[0]}`);
+      }
+      const subjectDir = join(outDir ?? join(ROOT, cfg.run.outDir, `${runId}-preflight`), 'subjects');
+      res.subject = await Subject.spawn(cfg, {
+        lang: 'node', platform: 'darwin', port: cfg.webhook.port, logDir: subjectDir, log, skipBuild: true,
+      });
+      await live.use(res.subject);
+      row(clientStep, 'OK', `@zoom/rtms ${res.subject.info?.version ?? '?'}; listening on ` +
+        `:${cfg.webhook.port}${cfg.webhook.path}, the endpoint behind your tunnel`);
+    } catch (err) {
+      row(clientStep, 'FAIL', message(err));
+      return done();
+    }
+
+    // 4. Meeting, and its settings as Zoom applied them
     try {
       res.meeting = await res.api.createMeeting({ topic: `RTMS probe preflight ${runId}` });
       res.pendingFile = recordPendingMeeting(cfg, `${runId}-preflight`, res.meeting);
-      watchMeeting(res.receiver, res.api, res.meeting);
       row('create meeting', 'OK', `meeting ${res.meeting.id}`);
     } catch (err) {
       row('create meeting', 'FAIL', message(err));
       return done();
     }
-
-    // 4. Host starts the meeting from the desktop client
     try {
-      const live = await startMeetingAsHost({ api: res.api, mods, meeting: res.meeting, cfg, log });
-      res.receiver.addMeetingUuid(live?.uuid);
-      meetingStarted = true;
+      const room = await checkWaitingRoom(res.api, res.meeting);
+      row('meeting settings: waiting room off', room.ok ? 'OK' : 'FAIL', room.detail);
+      if (!room.ok) return done();
+    } catch (err) {
+      row('meeting settings: waiting room off', 'FAIL', message(err));
+      return done();
+    }
+    watchMeeting(feed, res.api, res.meeting);
+    await res.subject.request('prepare', { spec: PREFLIGHT_SPEC, meeting: feed.identity() });
+
+    // 5. Host starts the meeting from the desktop client
+    const opened = Date.now();
+    feed.expectStart({ windowMs: (HOST_START_TIMEOUT_MS + LEARN_AFTER_START_MS) * scale });
+    try {
+      const liveMeeting = await startMeetingAsHost({ api: res.api, meeting: res.meeting, cfg, log });
+      meetingState.hostStarted();
+      feed.addMeetingUuid(liveMeeting?.uuid);
       row('host starts meeting (desktop client)', 'OK');
     } catch (err) {
-      row('host starts meeting (desktop client)', 'FAIL', `${message(err)}\n${mods.HOST_HELP}`);
+      row('host starts meeting (desktop client)', 'FAIL', `${message(err)}\n${HOST_HELP}`);
+      return done();
+    }
+    const hostStartedAt = Date.now();
+
+    // 6. One bot joins (so there is media to stream) and chats
+    await liveStep('bot joins (audio/video)', async () => {
+      res.bots = lazyBots(() => makeBots(botsMods, cfg, res.meeting, outDir, log));
+      const joined = await res.bots.ensureJoined(1);
+      lrow('bot joins (audio/video)', joined?.ok ? 'OK' : 'FAIL', joined?.detail ?? '');
+      if (joined?.ok) {
+        const chat = await res.bots.sendChat(0, `rtms preflight ${runId}`);
+        lrow('bot sends chat', chat?.ok ? 'OK' : 'WARN', chat?.detail ?? '');
+      }
+    });
+
+    // 7. The stream: started with the meeting, or through REST. Either way an
+    // rtms_started for this meeting since the start_url was opened counts.
+    let started = null;
+    await liveStep('RTMS stream', async () => {
+      const autoWait = Math.max(0, hostStartedAt + AUTO_START_WAIT_MS * scale - Date.now());
+      started = await feed.waitFor(isStart, autoWait, 'an RTMS stream started with the meeting', { since: opened })
+        .catch(() => null);
+      if (started) {
+        lrow('RTMS started (auto-start with the meeting)', 'OK', `stream ${started.streamId}; ${signatureNote(cfg)}`);
+        return;
+      }
+      try {
+        await rtms('start');
+        lrow('RTMS start (REST)', 'OK', `no stream started with the meeting within ${Math.round((AUTO_START_WAIT_MS * scale) / 1000)} s`);
+      } catch (err) {
+        failOrEnded('RTMS start (REST)', err);
+        return;
+      }
+      const waitMs = STARTED_TIMEOUT_MS * scale;
+      try {
+        started = await feed.waitFor(isStart, waitMs, 'meeting.rtms_started', { since: opened });
+        lrow('meeting.rtms_started webhook', 'OK', `stream ${started.streamId}; ${signatureNote(cfg)}`);
+      } catch {
+        lrow('meeting.rtms_started webhook', 'FAIL', missingStartDetail(feed, cfg, opened, waitMs));
+      }
+    });
+
+    // 8. The SDK client joins that stream and media arrives
+    if (started || meetingState.ended) {
+      await liveStep('SDK joins stream', () => checkSdkJoin(started, opened));
+    } else {
+      row('SDK joins stream', 'SKIP', 'no meeting.rtms_started for this meeting');
     }
 
-    // 5. RTMS start -> webhook, then pause/resume/stop
-    if (meetingStarted) {
-      const since = Date.now();
-      let rtmsStarted = false;
-      try {
-        res.receiver.expectStart();
-        await res.api.rtmsStatus(res.meeting.id, 'start', res.meeting.hostId);
-        rtmsStarted = true;
-        row('RTMS start (REST)', 'OK');
-      } catch (err) {
-        row('RTMS start (REST)', 'FAIL', message(err));
-      }
-      if (rtmsStarted) {
-        try {
-          const started = await res.receiver.waitFor(
-            (r) => r.event === 'meeting.rtms_started' && r.ours && r.receivedAt >= since,
-            STARTED_TIMEOUT_MS * cfg.run.timeoutScale, 'meeting.rtms_started', { since });
-          row('meeting.rtms_started webhook', 'OK',
-            `stream ${started.streamId}; signature ${started.verified ? 'verified' : 'NOT verified (no ZM_RTMS_WEBHOOK_SECRET)'}`);
-        } catch {
-          const rejected = res.receiver.rejected;
-          row('meeting.rtms_started webhook', 'FAIL', rejected
-            ? `${rejected} delivery(ies) rejected with 401: ZM_RTMS_WEBHOOK_SECRET does not match the RTMS app's Secret Token`
-            : `nothing arrived within ${STARTED_TIMEOUT_MS / 1000} s: check that the RTMS app's event subscription ` +
-              `(meeting.rtms_started/stopped) points at your tunnel and that it forwards to localhost:${cfg.webhook.port}${cfg.webhook.path}`);
-        }
-        for (const action of ['pause', 'resume', 'stop']) {
+    // 9. Pause, resume and stop through REST, then the stop is seen on both sides
+    if (started || meetingState.ended) {
+      for (const action of ['pause', 'resume']) {
+        await liveStep(`RTMS ${action} (REST)`, async () => {
           await sleep(3000);
+          const actionSince = Date.now();
           try {
-            await res.api.rtmsStatus(res.meeting.id, action, res.meeting.hostId);
-            row(`RTMS ${action} (REST)`, 'OK');
+            await rtms(action);
+            lrow(`RTMS ${action} (REST)`, 'OK');
           } catch (err) {
-            row(`RTMS ${action} (REST)`, 'FAIL', message(err));
+            failOrEnded(`RTMS ${action} (REST)`, err);
+            return;
           }
-        }
+          if (!sdkJoined) return;
+          const op = action === 'pause' ? SESSION_EVENT_PAUSE : SESSION_EVENT_RESUME;
+          const step = `SDK onSessionUpdate(${action.toUpperCase()})`;
+          try {
+            await res.subject.waitFor((e) => e.ev === 'cb' && e.name === 'sessionUpdate' && e.args?.[0] === op,
+              SESSION_UPDATE_WAIT_MS * scale, `${action} session update`, { since: actionSince });
+            lrow(step, 'OK');
+          } catch {
+            lrow(step, 'FAIL', `the REST call was accepted, but the SDK reported no ${action} within ` +
+              `${Math.round((SESSION_UPDATE_WAIT_MS * scale) / 1000)} s`);
+          }
+        });
+      }
+      let stopSince = null;
+      await liveStep('RTMS stop (REST)', async () => {
+        await sleep(3000);
         try {
-          const stopped = await res.receiver.waitFor((r) => r.event === 'meeting.rtms_stopped' && r.ours,
-            STOP_WAIT_MS * cfg.run.timeoutScale, 'meeting.rtms_stopped', { since });
-          row('meeting.rtms_stopped webhook', 'OK', `stop_reason ${stopped.payload?.stop_reason ?? '?'}`);
-        } catch {
-          row('meeting.rtms_stopped webhook', 'WARN', 'not received within 20 s (subscribe the app to meeting.rtms_stopped)');
+          stopSince = Date.now();
+          await rtms('stop');
+          lrow('RTMS stop (REST)', 'OK');
+        } catch (err) {
+          stopSince = null;
+          failOrEnded('RTMS stop (REST)', err);
         }
-      } else {
-        row('meeting.rtms_started webhook', 'SKIP', 'RTMS did not start');
-      }
-
-      // 6. One bot joins and chats
-      try {
-        res.bots = lazyBots(() => makeBots(mods, cfg, res.meeting, outDir, log));
-        const joined = await res.bots.ensureJoined(1);
-        row('bot joins (audio/video)', joined?.ok ? 'OK' : 'FAIL', joined?.detail ?? '');
-        if (joined?.ok) {
-          const chat = await res.bots.sendChat(0, `rtms preflight ${runId}`);
-          row('bot sends chat', chat?.ok ? 'OK' : 'WARN', chat?.detail ?? '');
+      });
+      if (stopSince !== null || meetingState.ended) {
+        await liveStep('meeting.rtms_stopped webhook', async () => {
+          try {
+            const stopped = await feed.waitFor((r) => r.event === 'meeting.rtms_stopped' && r.ours &&
+              (!started || r.streamId === started.streamId), STOP_WAIT_MS * scale, 'meeting.rtms_stopped', { since: stopSince });
+            lrow('meeting.rtms_stopped webhook', 'OK', `stop_reason ${stopped.stopReason ?? '?'}`);
+          } catch {
+            lrow('meeting.rtms_stopped webhook', 'WARN', 'not received within 20 s (subscribe the app to meeting.rtms_stopped)');
+          }
+        });
+        if (sdkJoined) {
+          await liveStep('SDK onLeave after RTMS stop', async () => {
+            try {
+              const left = await res.subject.waitFor((e) => e.ev === 'cb' && e.name === 'leave',
+                STOP_WAIT_MS * scale, 'leave callback', { since: stopSince });
+              lrow('SDK onLeave after RTMS stop', 'OK', `reason ${left.args?.[0] ?? '?'}`);
+            } catch (err) {
+              lrow('SDK onLeave after RTMS stop', 'FAIL', message(err));
+            }
+          });
         }
-      } catch (err) {
-        row('bot joins (audio/video)', 'FAIL', message(err));
       }
+    } else {
+      row('RTMS pause / resume / stop (REST)', 'SKIP', 'no stream for this meeting');
     }
   } catch (err) {
     row('preflight', 'FAIL', message(err));
@@ -799,6 +1187,41 @@ export async function preflight(cfg, { log = (m) => console.error(m), outDir, ru
     removeSignals();
   }
   return done();
+
+  // The subject joined the stream and media arrived: only then did RTMS start for real.
+  async function checkSdkJoin(started, since) {
+    let confirm;
+    try {
+      confirm = await res.subject.waitFor((e) => e.ev === 'cb' && e.name === 'joinConfirm',
+        JOIN_TIMEOUT_MS * scale, 'joinConfirm callback', { since });
+    } catch (err) {
+      const kept = started?.action === 'held' ? `; the SDK client kept the rtms_started (${started.reason})` : '';
+      lrow('SDK joins stream', 'FAIL', `${message(err)}${kept}`);
+      return;
+    }
+    const reason = confirm.args?.[0];
+    if (reason !== 0) {
+      lrow('SDK joins stream', 'FAIL', `onJoinConfirm(${reason})`);
+      return;
+    }
+    sdkJoined = true;
+    lrow('SDK joins stream', 'OK', `onJoinConfirm(0) for stream ${started.streamId}`);
+    // The bot sends speech and camera video, so each media type should arrive.
+    const kinds = ['audio', 'video', 'transcript'];
+    const deadline = Date.now() + MEDIA_WAIT_MS * scale;
+    let counts = {};
+    while (Date.now() < deadline) {
+      const snap = await res.subject.snapshot().catch(() => null);
+      counts = Object.fromEntries(kinds.map((m) => [m, snap?.media?.[m]?.count ?? 0]));
+      if (kinds.every((m) => counts[m] > 0)) break;
+      await sleep(2000);
+    }
+    const waited = Math.round((MEDIA_WAIT_MS * scale) / 1000);
+    for (const m of kinds) {
+      lrow(`SDK receives ${m}`, counts[m] > 0 ? 'OK' : 'FAIL',
+        counts[m] > 0 ? `${counts[m]} packets` : `no ${m} within ${waited} s of joining`);
+    }
+  }
 
   async function done() {
     await cleanup();

@@ -1,5 +1,9 @@
 // HTTP proxy: stream over websocket through the probe's local CONNECT proxy,
-// then drop every proxied connection and observe how the SDK and Zoom react.
+// then inject the two connection failures an app sees
+// (https://developers.zoom.us/docs/rtms/meetings/work-with-streams/#failover-and-reconnection):
+//   1. media only: drop the media connections, keep signaling. Zoom reports
+//      MEDIA_CONNECTION_INTERRUPTED (event 7) on the signaling connection.
+//   2. signaling: drop every connection. Zoom sends meeting.rtms_interrupted.
 
 import { pass, fail, notExercised, mediaBetween } from '../lib/expect.js';
 import { redact } from '../lib/redact.js';
@@ -7,6 +11,8 @@ import { redact } from '../lib/redact.js';
 const MEDIA = ['audio', 'video', 'transcript'];
 const STREAM_MS = 15000;
 const AFTER_DROP_MS = 30000;
+// Zoom waits about 30 s for the media connections to come back.
+const AFTER_MEDIA_DROP_MS = 20000;
 // Media counted as "resumed" only after the drop has had time to take effect.
 const RECOVERY_OFFSET_MS = 5000;
 
@@ -65,6 +71,36 @@ export default {
       st.before = Object.fromEntries(MEDIA.map((m) => [m, snap?.media?.[m]?.count ?? 0]));
       ctx.note('proxy before drop', { connections: st.connections, media: st.before });
 
+      // 1. Media connections only.
+      ctx.mark('drop-media');
+      const mediaDropT = Date.now();
+      const { dropped, kept } = ctx.proxy.dropAllButOldest();
+      await ctx.sleep(ctx.timeouts(AFTER_MEDIA_DROP_MS));
+      const mediaEndT = Date.now();
+      {
+        const after = timeline(ctx).filter((e) => e.t >= mediaDropT && e.t < mediaEndT);
+        const cb = (name) => after.filter((e) => e.ev === 'cb' && e.name === name);
+        st.media = {
+          dropped,
+          kept: clean(ctx, kept),
+          mediaInterrupted: cb('mediaInterrupted').length,
+          rtmsInterrupted: after.filter((e) => e.ev === 'webhook' && e.event === 'meeting.rtms_interrupted').length,
+          leave: cb('leave').map((e) => e.args?.[0]),
+          audioAfter: mediaBetween(timeline(ctx), 'audio', mediaDropT + RECOVERY_OFFSET_MS, mediaEndT),
+          liveAfter: clean(ctx, ctx.proxy.liveTargets()),
+        };
+        ctx.note('proxy after media-only drop', st.media);
+      }
+
+      // 2. Every connection, signaling included, on a new stream: a second
+      // drop on the same stream would land while the SDK is still rejoining
+      // after the first one.
+      started = false;
+      await ctx.stopStream();
+      await ctx.subject.request('prepare', { spec: specFor(ctx, url) });
+      await ctx.startStream();
+      started = true;
+      await ctx.sleep(ctx.timeouts(STREAM_MS));
       ctx.mark('drop');
       st.dropT = Date.now();
       await ctx.proxy.dropAll();
@@ -81,8 +117,8 @@ export default {
         leave: cb('leave').map((e) => e.args?.[0]),
         audioAfter: mediaBetween(timeline(ctx), 'audio', st.dropT + RECOVERY_OFFSET_MS, st.endT),
         connectionsAfter: connectionCount(ctx.proxy),
-        // Re-sent rtms_started for a known stream: 'retry' is dropped, 'failover' is forwarded.
-        failoverStarts: (ctx.receiver?.duplicates ?? []).filter((d) => d.receivedAt >= st.dropT).map((d) => d.kind),
+        // rtms_started re-sent for a running stream, as the feed classified it ('retry': same body, 'failover': new body).
+        failoverStarts: (ctx.feed?.duplicates ?? []).filter((d) => d.receivedAt >= st.dropT).map((d) => d.kind),
       };
       ctx.note('proxy after drop', st.observed);
     } catch (err) {
@@ -118,14 +154,31 @@ export default {
       },
     },
     {
-      id: 'drop-media-interrupted',
+      // Known gap: when a media connection closes, the C++ SDK stops the whole
+      // session (signaling included) and rejoins, so Zoom reports a signaling
+      // interruption (meeting.rtms_interrupted) and has no signaling connection
+      // left to send MEDIA_CONNECTION_INTERRUPTED on.
+      id: 'media-drop-interrupted',
       level: 'best-effort',
       check: (snap, ctx) => {
-        const o = state(ctx).observed;
-        if (!o) return notExercised('connections were not dropped');
-        return o.mediaInterrupted > 0
-          ? pass(`${o.mediaInterrupted} mediaInterrupted callbacks`)
-          : fail('no mediaInterrupted callback after the drop');
+        const m = state(ctx).media;
+        if (!m) return notExercised('media connections were not dropped');
+        if (!m.dropped) return notExercised(`only one proxied connection was live (${m.kept ?? 'none'})`);
+        return m.mediaInterrupted > 0
+          ? pass(`${m.mediaInterrupted} mediaInterrupted callback(s) after dropping ${m.dropped} media connection(s)`)
+          : fail(`no mediaInterrupted callback after dropping ${m.dropped} media connection(s): the SDK rejoins the ` +
+            `whole session on a media drop (rtms_interrupted webhooks ${m.rtmsInterrupted})`);
+      },
+    },
+    {
+      id: 'media-drop-recovery',
+      level: 'required',
+      check: (snap, ctx) => {
+        const m = state(ctx).media;
+        if (!m) return notExercised('media connections were not dropped');
+        const detail = `audio after drop ${m.audioAfter}; leave [${m.leave.join(',')}]; ` +
+          `rtms_interrupted webhooks ${m.rtmsInterrupted}; live connections ${m.liveAfter.length}`;
+        return m.audioAfter > 0 && m.leave.length === 0 ? pass(detail) : fail(detail);
       },
     },
     {

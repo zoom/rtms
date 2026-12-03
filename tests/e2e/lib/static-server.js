@@ -1,4 +1,4 @@
-// Minimal static file server for the bot pages (e2e/web). Binds 127.0.0.1 on a
+// Minimal static file server for the bot pages (tests/e2e/web). Binds 127.0.0.1 on a
 // random port; 127.0.0.1 is a secure context, so getUserMedia and
 // getDisplayMedia work over plain http.
 

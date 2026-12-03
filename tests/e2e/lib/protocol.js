@@ -1,5 +1,5 @@
 // JSON-lines protocol between the orchestrator and the language subjects.
-// See e2e/PROTOCOL.md. One JSON object per line; subjects log to stderr only.
+// See tests/e2e/PROTOCOL.md. One JSON object per line; subjects log to stderr only.
 
 export function encode(message) {
   return `${JSON.stringify(message)}\n`;

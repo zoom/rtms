@@ -1,6 +1,8 @@
-// Webhook self-test: the subject exercises its own webhook server and the
+// Webhook self-test: the subject sends crafted requests to its own webhook
+// server (signed with the real ZM_RTMS_WEBHOOK_SECRET) and checks the
 // binding's signature helpers against tests/fixtures/webhook_vectors.json.
-// Offline: needs no meeting and never triggers a join.
+// Offline: needs no meeting and never triggers a join. Without a Secret Token
+// the signature checks are N/A: the server does not verify then.
 
 import { pass, fail, notExercised, na } from '../lib/expect.js';
 import { redact } from '../lib/redact.js';
@@ -47,7 +49,8 @@ function groupOf(item) {
 }
 
 function describe(item) {
-  return `${item.name}: ${item.ok ? 'ok' : 'FAILED'}${item.detail ? ` (${item.detail})` : ''}`;
+  const status = item.na ? `N/A: ${item.na}` : item.ok ? 'ok' : 'FAILED';
+  return `${item.name}: ${status}${item.detail ? ` (${item.detail})` : ''}`;
 }
 
 // Builds the check for one group: PASS when every item in it passed.
@@ -63,7 +66,9 @@ function groupCheck(group) {
       return notExercised(clean(ctx, `no selftest item matched ${group.re}; items: ${st.items.map((i) => i.name).join(', ')}`));
     }
     const detail = clean(ctx, items.map(describe).join('; '));
-    return items.every((item) => item.ok === true) ? pass(detail) : fail(detail);
+    const run = items.filter((item) => !item.na);
+    if (run.length === 0) return na(clean(ctx, [...new Set(items.map((item) => item.na))].join('; ')));
+    return run.every((item) => item.ok === true) ? pass(detail) : fail(detail);
   };
 }
 
@@ -92,8 +97,10 @@ export default {
         const st = state(ctx);
         if (st.error) return fail(clean(ctx, `selftest request failed: ${st.error}`));
         if (!Array.isArray(st.items) || st.items.length === 0) return fail('selftest returned no items');
-        const failed = st.items.filter((item) => item.ok !== true);
-        return pass(`${st.items.length} items, ${failed.length} failed`);
+        const notApplicable = st.items.filter((item) => item.na);
+        const failed = st.items.filter((item) => !item.na && item.ok !== true);
+        return pass(`${st.items.length} items, ${failed.length} failed` +
+          `${notApplicable.length ? `, ${notApplicable.length} N/A (${notApplicable[0].na})` : ''}`);
       },
     },
     ...[...GROUPS, { id: 'selftest-other', label: 'other selftest items' }].map((group) => ({

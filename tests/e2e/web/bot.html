@@ -9,7 +9,7 @@
 <!--
   RTMS probe bot: a guest that joins a meeting with the Zoom Meeting SDK for
   Web (Client View, loaded from the Zoom CDN) and sends audio, video, chat and
-  screen share. Driven by e2e/lib/bots.js through window.e2eBot.
+  screen share. Driven by tests/e2e/lib/bots.js through window.e2eBot.
 
   Query parameters: v=<Meeting SDK version> (default 6.10.5); left=1 marks the
   page the SDK navigates to after leaving (no SDK is loaded).
@@ -159,7 +159,17 @@
     return b ? (b.getAttribute('aria-label') || '') : '';
   }
 
+  // In the meeting when the meeting toolbar is on screen; in the waiting room
+  // when its page is shown instead. onUserIsInWaitingRoom alone is not proof:
+  // it also fires while a guest is being admitted.
+  function refreshRoomState() {
+    const toolbar = !!(find('button.join-audio-container__btn') || find('button.send-video-container__btn'));
+    const text = (document.body && document.body.innerText) || '';
+    st.waitingRoom = !toolbar && /host will let you in|waiting for the host to let you in/i.test(text);
+  }
+
   function refreshMediaState() {
+    refreshRoomState();
     const a = footerAudioLabel();
     if (a === 'mute my microphone') st.audio = 'unmuted';
     else if (a === 'unmute my microphone') st.audio = 'muted';
@@ -219,7 +229,6 @@
         window.ZoomMtg.inMeetingServiceListener(name, (data) => {
           record(name, data);
           if (name === 'onMeetingStatus' && data && Number(data.meetingStatus) === 3) st.joined = false;
-          if (name === 'onUserIsInWaitingRoom') st.waitingRoom = true;
           if (name === 'onUserLeave' && data && st.userId !== null && Number(data.userId) === st.userId) st.joined = false;
         });
       } catch (e) {

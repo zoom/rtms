@@ -1,5 +1,5 @@
 // Expectation helpers for scenarios. Checks are evaluated in the orchestrator
-// so both bindings are judged by the same rules. See e2e/PROTOCOL.md.
+// so both bindings are judged by the same rules. See tests/e2e/PROTOCOL.md.
 
 export const STATUSES = ['PASS', 'FAIL', 'NOT_EXERCISED', 'N/A'];
 

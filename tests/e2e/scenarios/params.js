@@ -1,7 +1,9 @@
-// Media parameters: reconfigure audio, video, deskshare and transcript on a
-// live stream and check what arrives after each change. The full matrix runs
-// on node/linux; other subjects run one step per codec family. Invalid
-// combinations must be rejected client-side by both bindings.
+// Media parameters: each step joins a fresh stream with that step's audio,
+// video, deskshare or transcript parameters and checks what arrives. The SDK
+// takes media parameters only before join (config() is rejected once the
+// session is up), so a step is one stream. The full matrix runs on node/linux;
+// other subjects run one step per codec family. Invalid combinations must be
+// rejected client-side by both bindings.
 
 import { pass, fail, notExercised, na, mediaBetween } from '../lib/expect.js';
 import { redact } from '../lib/redact.js';
@@ -10,6 +12,7 @@ import { redact } from '../lib/redact.js';
 const CONTENT_RAW_AUDIO = 2;
 const CONTENT_RAW_VIDEO = 3;
 const CODEC = { L16: 1, G711: 2, G722: 3, OPUS: 4, JPG: 5, PNG: 6, H264: 7 };
+const SAMPLE_RATE_8K = 0;
 const SAMPLE_RATE_16K = 1;
 const SAMPLE_RATE_48K = 3;
 const CHANNEL_MONO = 1;
@@ -23,15 +26,17 @@ const LANGUAGE_ENGLISH = 9;
 const LANGUAGE_SPANISH = 28;
 const FRAME_MS = 20;
 
-// How long each step is held, and how long to let packets in the old format
-// drain before counting starts.
-const HOLD_MS = { audio: 5000, video: 5000, deskshare: 5000, transcript: 8000 };
-const SETTLE_MS = 1500;
+// How long each step's stream is held after the join.
+const HOLD_MS = { audio: 5000, video: 5000, deskshare: 5000, transcript: 15000 };   // transcript: at least one full turn of the bots' speech loop
 
-const audio = (codec, dataOpt) => ({
-  contentType: CONTENT_RAW_AUDIO, codec, sampleRate: SAMPLE_RATE_16K, channel: CHANNEL_MONO,
-  dataOpt, duration: FRAME_MS, frameSize: (16000 * FRAME_MS) / 1000,
-});
+// G.711 is an 8 kHz codec (the server rejects other rates); the others here run at 16 kHz.
+const audio = (codec, dataOpt) => {
+  const hz = codec === CODEC.G711 ? 8000 : 16000;
+  return {
+    contentType: CONTENT_RAW_AUDIO, codec, sampleRate: hz === 8000 ? SAMPLE_RATE_8K : SAMPLE_RATE_16K, channel: CHANNEL_MONO,
+    dataOpt, duration: FRAME_MS, frameSize: (hz * FRAME_MS) / 1000,
+  };
+};
 const video = (codec, resolution, fps) => ({
   contentType: CONTENT_RAW_VIDEO, codec, resolution, dataOpt: VIDEO_SINGLE_ACTIVE_STREAM, fps,
 });
@@ -41,9 +46,9 @@ const OPUS_STEREO = {
   dataOpt: AUDIO_MULTI_STREAMS, duration: FRAME_MS, frameSize: (48000 * FRAME_MS) / 1000,
 };
 
-// `baseline` steps match the initial spec params, so their media must arrive;
-// live reconfiguration is checked best-effort (the server may reject it).
-// `reduced` steps form the one-per-codec-family set.
+// `baseline` steps are the binding defaults' families, so their media must
+// arrive; the other combinations are best-effort. `reduced` steps form the
+// one-per-codec-family set.
 const STEPS = [
   { id: 'audio-l16-multi', kind: 'audio', params: audio(CODEC.L16, AUDIO_MULTI_STREAMS), baseline: true, reduced: true },
   { id: 'audio-l16-mixed', kind: 'audio', params: audio(CODEC.L16, AUDIO_MIXED_STREAM) },
@@ -82,22 +87,38 @@ const clean = (ctx, value) => redact(value, ctx.cfg?.secrets ?? []);
 const fullMatrix = (ctx) => ctx.lang === 'node' && ctx.platform === 'linux';
 const stepsFor = (ctx) => (fullMatrix(ctx) ? STEPS : STEPS.filter((s) => s.reduced));
 
-async function runStep(ctx, step) {
+// The spec for one step: only that media type, with the step's parameters.
+function stepSpec(step) {
+  return {
+    scenario: 'params',
+    media: [step.kind],
+    events: ['joinConfirm', 'leave'],
+    params: { [step.kind]: step.params },
+    logLevel: 'debug',
+  };
+}
+
+async function runStep(ctx, step, during) {
   const result = {};
   state(ctx).steps[step.id] = result;
   ctx.mark(`step:${step.id}`);
   try {
-    await ctx.subject.call('setParams', step.kind, step.params);
+    await ctx.subject.request('reset');
+    await ctx.subject.request('prepare', { spec: stepSpec(step) });
+    await ctx.startStream();
   } catch (err) {
     result.error = clean(ctx, err?.message ?? String(err));
   }
-  // Drop packets still in the previous format, then count fresh ones.
-  await ctx.sleep(SETTLE_MS);
-  await ctx.subject.request('reset', { statsOnly: true });   // keeps the live client
   result.t0 = Date.now();
-  await ctx.sleep(Math.max(1000, ctx.timeouts(HOLD_MS[step.kind]) - SETTLE_MS));
+  if (during && !result.error) await during();
+  await ctx.sleep(ctx.timeouts(HOLD_MS[step.kind]));
   result.t1 = Date.now();
   const snap = await ctx.subject.snapshot();
+  try {
+    await ctx.stopStream();
+  } catch (err) {
+    result.stopError = clean(ctx, err?.message ?? String(err));
+  }
   result.media = snap?.media?.[step.kind] ?? { count: 0 };
   const m = result.media;
   ctx.note(`step ${step.id}`, clean(ctx, {
@@ -115,19 +136,21 @@ function stepCheck(step) {
     if (!stepsFor(ctx).includes(step)) return na('reduced matrix (the full matrix runs on node/linux)');
     const r = state(ctx).steps[step.id];
     if (!r) return notExercised('step did not run');
-    if (r.error) return fail(`setParams threw: ${r.error}`);
+    if (r.error) return fail(`stream with these parameters failed: ${r.error}`);
     const m = r.media ?? {};
     // The timeline is a cross-check in case the snapshot was cleared early.
     const seen = Math.max(m.count ?? 0, mediaBetween(ctx.subject?.timeline ?? [], step.kind, r.t0, r.t1));
-    if (!(seen > 0)) return fail(`no ${step.kind} packets after the change`);
+    if (!(seen > 0)) return fail(`no ${step.kind} packets on the stream joined with these parameters`);
     const problems = [];
     if (step.kind === 'audio') {
       const ids = [...(m.userIds ?? []), ...(m.samples ?? []).map((s) => s.userId)];
-      if (step.params.dataOpt === AUDIO_MIXED_STREAM && ids.some((id) => id !== 0)) {
-        problems.push(`mixed stream should carry userId 0, saw ${[...new Set(ids)].join(',')}`);
+      // A mixed stream identifies no speaker (userId 0 or -1); multi streams carry participants' userIds.
+      const noSpeaker = (id) => id === 0 || id === -1;
+      if (step.params.dataOpt === AUDIO_MIXED_STREAM && ids.some((id) => !noSpeaker(id))) {
+        problems.push(`mixed stream should not identify a speaker, saw userId ${[...new Set(ids)].join(',')}`);
       }
-      if (step.params.dataOpt === AUDIO_MULTI_STREAMS && ids.length && !ids.some((id) => id !== 0)) {
-        problems.push('multi streams should carry participant userIds, saw only 0');
+      if (step.params.dataOpt === AUDIO_MULTI_STREAMS && ids.length && ids.every(noSpeaker)) {
+        problems.push(`multi streams should carry participant userIds, saw only ${[...new Set(ids)].join(',')}`);
       }
     }
     if (step.kind === 'video' || step.kind === 'deskshare') {
@@ -154,24 +177,16 @@ export default {
   offline: false,
   appliesTo: () => true,
 
-  spec: () => ({
-    scenario: 'params',
-    media: ['audio', 'video', 'deskshare', 'transcript'],
-    events: ['joinConfirm', 'leave'],
-    params: {
-      audio: audio(CODEC.L16, AUDIO_MULTI_STREAMS),
-      video: video(CODEC.H264, RESOLUTION_HD, 30),
-      transcript: { srcLanguage: LANGUAGE_ENGLISH, enableLid: false },
-    },
-    logLevel: 'debug',
-  }),
+  // The first step's spec: the invalid-combination checks need a client.
+  spec: () => stepSpec(STEPS[0]),
 
   async drive(ctx) {
     const st = state(ctx);
     // Do not rely on an earlier scenario having left the bots in the meeting.
     ctx.note('bot ensureJoined', clean(ctx, await ctx.bots.ensureJoined(ctx.cfg.run.bots)));
-    await ctx.startStream();
-    try {
+    // Invalid combinations are rejected by the binding's own validation, before anything reaches
+    // the SDK. The calls need a client, so they run on the first step's stream.
+    const checkInvalid = async () => {
       for (const combo of INVALID) {
         try {
           await ctx.subject.call('setParams', combo.kind, combo.params);
@@ -181,19 +196,19 @@ export default {
         }
         ctx.note(combo.id, st.invalid[combo.id]);
       }
+    };
 
-      for (const step of stepsFor(ctx)) {
-        const sharing = step.kind === 'deskshare';
-        if (sharing) {
-          const share = await ctx.bots.startShare(0);
-          ctx.note('bot startShare(0)', clean(ctx, share));
-          await ctx.sleep(ctx.timeouts(3000));
-        }
-        await runStep(ctx, step);
-        if (sharing) ctx.note('bot stopShare(0)', clean(ctx, await ctx.bots.stopShare(0)));
+    let first = true;
+    for (const step of stepsFor(ctx)) {
+      const sharing = step.kind === 'deskshare';
+      if (sharing) {
+        const share = await ctx.bots.startShare(0);
+        ctx.note('bot startShare(0)', clean(ctx, share));
+        await ctx.sleep(ctx.timeouts(3000));
       }
-    } finally {
-      await ctx.stopStream();
+      await runStep(ctx, step, first ? checkInvalid : null);
+      first = false;
+      if (sharing) ctx.note('bot stopShare(0)', clean(ctx, await ctx.bots.stopShare(0)));
     }
   },
 

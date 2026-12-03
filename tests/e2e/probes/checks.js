@@ -1,5 +1,5 @@
 // Metadata and payload checks shared by the Node subject (Python mirror:
-// checks.py). Rules are defined in e2e/PROTOCOL.md ("snapshot value").
+// checks.py). Rules are defined in tests/e2e/PROTOCOL.md ("snapshot value").
 // Pure functions: no SDK import, safe to load anywhere.
 
 const MAX_STRING = 512;
@@ -34,7 +34,9 @@ function checkTimestamp(name, value, now, problems) {
 }
 
 // Returns a list of human-readable problems; empty when the metadata is sane.
-export function validateMetadata(md, now = Date.now()) {
+// startTs/endTs mark an utterance's bounds and are only set for transcript
+// packets; for other media the SDK leaves them unset.
+export function validateMetadata(md, now = Date.now(), kind = 'transcript') {
   if (md === null || typeof md !== 'object' || Array.isArray(md)) {
     return [`metadata is not an object (${md === null ? 'null' : typeof md})`];
   }
@@ -46,10 +48,12 @@ export function validateMetadata(md, now = Date.now()) {
 
   if (!Number.isInteger(md.userId)) problems.push(`userId is not an integer (${md.userId})`);
 
-  const startOk = checkTimestamp('startTs', md.startTs, now, problems);
-  const endOk = checkTimestamp('endTs', md.endTs, now, problems);
-  if (startOk && endOk && md.endTs < md.startTs) {
-    problems.push(`endTs < startTs (${md.endTs} < ${md.startTs})`);
+  if (kind === 'transcript') {
+    const startOk = checkTimestamp('startTs', md.startTs, now, problems);
+    const endOk = checkTimestamp('endTs', md.endTs, now, problems);
+    if (startOk && endOk && md.endTs < md.startTs) {
+      problems.push(`endTs < startTs (${md.endTs} < ${md.startTs})`);
+    }
   }
 
   const ai = md.aiInterpreter;

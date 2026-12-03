@@ -1,4 +1,5 @@
-// Zoom webhook signing (v0 scheme), shared by the receiver and the forwarder.
+// Zoom webhook signing (v0 scheme), used by the Node subject's webhook
+// selftest (requests to its own server) and the unit tests.
 // x-zm-signature = "v0=" + hex(HMAC-SHA256(secret, `v0:${timestamp}:${rawBody}`))
 
 import { createHmac, timingSafeEqual } from 'node:crypto';

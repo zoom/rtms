@@ -55,6 +55,24 @@ function safePath(path) {
   return path.replace(/^\/users\/[^/]+/, '/users/{host}');
 }
 
+// Code 3000 ("Meeting has not started") after the host started the meeting:
+// the meeting has ended. Not retried.
+export class MeetingEndedError extends Error {
+  constructor({ meetingId, action, cause }) {
+    const where = `${cause?.method || ''} ${safePath(cause?.path || '')}`.trim();
+    super(`meeting ${meetingId} has ended: Zoom answered ${where} with HTTP ${cause?.status ?? 400}, code 3000 ` +
+      `("${cause?.zoomMessage || 'Meeting has not started'}"), which after the host started the meeting means it is over`);
+    this.name = 'MeetingEndedError';
+    this.meetingId = meetingId;
+    this.action = action;
+    this.code = 3000;
+    this.status = cause?.status;
+    this.zoomMessage = cause?.zoomMessage;
+    this.at = Date.now();
+    this.cause = cause;
+  }
+}
+
 export class ZoomApiError extends Error {
   constructor({ status, code, message, path, method }) {
     const explanation = explainZoomError(code, status, message);
@@ -94,12 +112,20 @@ export class ZoomApi {
   #token = null;       // { value, expiresAt }
   #tokenPending = null;
   #hosts = new Map();  // meetingId → host_id from createMeeting
+  #started = new Set(); // meetings the host has started (waitForStarted saw 'started')
 
-  constructor(cfg, { log = () => {}, apiBase = API_BASE, oauthUrl = OAUTH_URL } = {}) {
+  constructor(cfg, { log = () => {} } = {}) {
     this.#cfg = cfg;
     this.#log = (msg) => log(redact(String(msg), cfg.secrets || []));
-    this.apiBase = apiBase;
-    this.oauthUrl = oauthUrl;
+  }
+
+  // After this, code 3000 for the meeting means it has ended (MeetingEndedError).
+  markStarted(meetingId) {
+    this.#started.add(String(meetingId));
+  }
+
+  hasStarted(meetingId) {
+    return this.#started.has(String(meetingId));
   }
 
   // Server-to-Server OAuth access token, cached until shortly before expiry.
@@ -113,7 +139,7 @@ export class ZoomApi {
 
   async #fetchToken() {
     const { accountId, clientId, clientSecret } = this.#cfg.s2s;
-    const url = `${this.oauthUrl}?grant_type=account_credentials&account_id=${encodeURIComponent(accountId)}`;
+    const url = `${OAUTH_URL}?grant_type=account_credentials&account_id=${encodeURIComponent(accountId)}`;
     const basic = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
     let res;
     try {
@@ -152,7 +178,7 @@ export class ZoomApi {
       const started = Date.now();
       let res;
       try {
-        res = await fetch(`${this.apiBase}${path}`, {
+        res = await fetch(`${API_BASE}${path}`, {
           method,
           headers: {
             authorization: `Bearer ${token}`,
@@ -174,7 +200,8 @@ export class ZoomApi {
       }
 
       const json = await readJson(res);
-      this.#log(`zoom-api: ${method} ${safePath(path)} → ${res.status} (${Date.now() - started} ms)`);
+      const failure = res.ok ? '' : ` code ${json?.code ?? 'none'} "${redact(String(json?.message ?? res.statusText ?? ''), this.#cfg.secrets)}"`;
+      this.#log(`zoom-api: ${method} ${safePath(path)} → ${res.status}${failure} (${Date.now() - started} ms)`);
       if (res.ok) return json;
 
       // Expired/revoked token: refresh once and retry.
@@ -253,7 +280,10 @@ export class ZoomApi {
     while (true) {
       const meeting = await this.getMeeting(id);
       status = meeting?.status || 'unknown';
-      if (status === 'started') return meeting;
+      if (status === 'started') {
+        this.markStarted(id);
+        return meeting;
+      }
       const elapsedMs = Date.now() - started;
       if (elapsedMs >= timeoutMs) {
         throw new Error(`Meeting ${id} did not start within ${Math.round(timeoutMs / 1000)} s (status "${status}")`);
@@ -264,8 +294,9 @@ export class ZoomApi {
   }
 
   // RTMS app control: action ∈ start | pause | resume | stop. Expects 204.
-  // Retries while the host is still joining (2308/3000), on 5xx, and on 13277
-  // for start (a preceding stop may still be settling).
+  // Retries while the host is still joining (2308, and 3000 until the host
+  // start is confirmed), on 5xx, and on 13277 for start (a preceding stop may
+  // still be settling). Code 3000 after the start throws MeetingEndedError.
   async rtmsStatus(meetingId, action, hostId, { retries = 5, onRetry } = {}) {
     let participant = hostId ?? this.#hosts.get(String(meetingId));
     if (!participant) {
@@ -285,6 +316,9 @@ export class ZoomApi {
         return { action, attempts: attempt + 1 };
       } catch (err) {
         const code = Number(err.code);
+        if (err instanceof ZoomApiError && code === 3000 && this.hasStarted(meetingId)) {
+          throw new MeetingEndedError({ meetingId, action, cause: err });
+        }
         const retryable = err instanceof ZoomApiError && (
           code === 2308 || code === 3000 || err.status >= 500 || err.status === 429 ||
           (code === 13277 && action === 'start'));
@@ -312,14 +346,23 @@ export class ZoomApi {
   }
 
   // Delete the meeting. Returns false when it no longer exists.
-  async deleteMeeting(id) {
-    try {
-      await this.request('DELETE', `/meetings/${encodeURIComponent(String(id))}`);
-      this.#hosts.delete(String(id));
-      return true;
-    } catch (err) {
-      if (err instanceof ZoomApiError && (Number(err.code) === 3001 || err.status === 404)) return false;
-      throw err;
+  // Ending a meeting is asynchronous: until Zoom finishes, DELETE answers 3002
+  // ("in progress"), so that code is retried for up to inProgressMs.
+  async deleteMeeting(id, { inProgressMs = 60_000, intervalMs = 3000 } = {}) {
+    const deadline = Date.now() + inProgressMs;
+    for (;;) {
+      try {
+        await this.request('DELETE', `/meetings/${encodeURIComponent(String(id))}`);
+        this.#hosts.delete(String(id));
+        return true;
+      } catch (err) {
+        if (err instanceof ZoomApiError && (Number(err.code) === 3001 || err.status === 404)) return false;
+        if (err instanceof ZoomApiError && Number(err.code) === 3002 && Date.now() + intervalMs < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, intervalMs));
+          continue;
+        }
+        throw err;
+      }
     }
   }
 }

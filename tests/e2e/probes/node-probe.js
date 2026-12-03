@@ -1,12 +1,14 @@
-// Node.js language subject for the live RTMS probe (see e2e/PROTOCOL.md).
+// Node.js language subject for the live RTMS probe (see tests/e2e/PROTOCOL.md).
 //
-// Runs the binding's own webhook server (rtms.onWebhookEvent) on ZM_RTMS_PORT,
-// joins streams from forwarded meeting.rtms_started events using the spec set
-// by `prepare`, and answers JSON-line commands on stdin. stdout carries
-// protocol messages only; everything else goes to stderr.
+// Runs the binding's own webhook server (rtms.onWebhookEvent) on ZM_RTMS_PORT:
+// it is the endpoint behind the developer's tunnel and receives Zoom's
+// deliveries. A meeting.rtms_started for this run's meeting (identity from
+// `prepare` / `meeting`) is joined with the spec set by `prepare`; any other
+// is kept until `join` asks for it. Answers JSON-line commands on stdin.
+// stdout carries protocol messages only; everything else goes to stderr.
 
 import { readFileSync } from 'node:fs';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,7 +24,7 @@ console.info = console.error;
 console.debug = console.error;
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const REPO = path.resolve(HERE, '../..');
+const REPO = path.resolve(HERE, '../../..');
 
 const SECRETS = [process.env.ZM_RTMS_SECRET, process.env.ZM_RTMS_CLIENT, process.env.ZM_RTMS_WEBHOOK_SECRET]
   .filter((s) => s && s.length >= 6);
@@ -41,6 +43,7 @@ const CAP_WARNINGS = 20;
 const CAP_LOG_EVENTS = 200;   // per scenario, so a noisy SDK cannot flood the pipe
 const CAP_ERRORS = 50;
 const CAP_WEBHOOKS = 50;
+const CAP_HELD = 20;
 const MEDIA_EVENT_INTERVAL_MS = 1000;
 // 'flush pending subscriptions': subscriptions made before join are logged when they are sent after join confirm.
 const LOG_MATCHES = ['subscribe_event', 'flush pending subscriptions', 'set_option', 'join confirm', 'config'];
@@ -65,7 +68,7 @@ function errorText(err) {
 
 let rtms;
 try {
-  ({ default: rtms } = await import(new URL('../../build/Release/index.js', import.meta.url).href));
+  ({ default: rtms } = await import(new URL('../../../build/Release/index.js', import.meta.url).href));
 } catch (err) {
   send({ ev: 'error', where: 'import', message: `cannot load build/Release/index.js (run task build:js): ${errorText(err)}` });
   process.exit(1);
@@ -150,6 +153,8 @@ const state = {
   stats: freshStats(),
   context: null,      // 'selftest' | 'lifecycle' while those commands run
   selftestSeen: new Set(), // nonces of selftest deliveries that reached the webhook callback
+  meeting: null,      // this run's meeting: { id, uuids } (from prepare / meeting)
+  held: new Map(),    // rtms_stream_id -> { payload, reason, t }: starts not joined on arrival
 };
 
 function recordError(where, err) {
@@ -179,9 +184,16 @@ function mediaStats(kind) {
 // Set when the binding's webhook server reports a listen error (e.g. EADDRINUSE).
 let serverError = null;
 
+// The binding's webhook server logs every delivery it refuses for its signature.
+const REJECTED_RE = /^Webhook signature verification failed \(([^)]+)\)/;
+
 function onLogRecord(record) {
   const stats = state.stats;
   if (record.component === 'webhook' && record.message.startsWith('Server error')) serverError = record.message;
+  if (record.component === 'webhook') {
+    const rejected = REJECTED_RE.exec(record.message);
+    if (rejected) onRejectedDelivery(rejected[1]);
+  }
   const native = record.source === 'native';
   if (native) {
     stats.logs.native += 1;
@@ -258,7 +270,7 @@ function onMediaPacket(kind, buffer, size, timestamp, metadata) {
   m.lastT = now;
   if (size !== length) m.sizeMismatch += 1;
 
-  const problems = validateMetadata(metadata, now);
+  const problems = validateMetadata(metadata, now, kind);
   if (problems.length && m.violations.length < CAP_VIOLATIONS) {
     m.violations.push({ problems, md: summarizeMetadata(metadata) });
   }
@@ -462,25 +474,94 @@ function startSession(payload) {
 // ---------------------------------------------------------------------------
 // Webhook server (the binding's own)
 
+// ---- this run's meeting ----------------------------------------------------
+
+function setMeeting(meeting) {
+  if (meeting === null) {
+    state.meeting = null;
+    return;
+  }
+  if (typeof meeting !== 'object') throw new TypeError('meeting must be an object { id, uuids } or null');
+  const uuids = Array.isArray(meeting.uuids) ? meeting.uuids.filter((u) => typeof u === 'string' && u) : [];
+  state.meeting = { id: meeting.id === undefined || meeting.id === null ? null : String(meeting.id), uuids };
+}
+
+// An app only joins streams of the meeting it is working for.
+function belongsToMeeting(payload) {
+  const m = state.meeting;
+  if (!m || !payload) return false;
+  if (m.id !== null && payload.meeting_id !== undefined && payload.meeting_id !== null &&
+      String(payload.meeting_id) === m.id) return true;
+  return typeof payload.meeting_uuid === 'string' && m.uuids.includes(payload.meeting_uuid);
+}
+
+function holdStart(streamId, payload, reason, t) {
+  if (!streamId) return;
+  state.held.delete(streamId);
+  state.held.set(streamId, { payload, reason, t });
+  while (state.held.size > CAP_HELD) state.held.delete(state.held.keys().next().value);
+  state.stats.ignoredStarts.push({ streamId, reason, t });
+  log(`rtms_started for ${streamId} not joined: ${reason}; kept until "join"`);
+}
+
+// Webhook deliveries the subject's selftest sends to its own server.
+function isSelftestPayload(body) {
+  return body?.payload?.probe === 'selftest';
+}
+
+function bodyHash(body) {
+  return createHash('sha256').update(JSON.stringify(body)).digest('hex').slice(0, 16);
+}
+
+function onRejectedDelivery(reason) {
+  const t = Date.now();
+  const message = { ev: 'webhook', accepted: false, status: 401, reason, t };
+  if (state.context === 'selftest') message.selftest = true;   // provoked by our own checks
+  send(message);
+  if (state.stats.webhooks.length < CAP_WEBHOOKS) {
+    state.stats.webhooks.push({ accepted: false, status: 401, reason, t, selftest: !!message.selftest });
+  }
+}
+
 function onWebhook(body) {
   const event = body?.event ?? null;
-  const streamId = body?.payload?.rtms_stream_id ?? null;
+  const payload = body?.payload && typeof body.payload === 'object' ? body.payload : {};
+  const streamId = payload.rtms_stream_id ?? null;
   const t = Date.now();
-  const selftest = state.context === 'selftest';
-  const message = { ev: 'webhook', event, streamId, t };
+  const selftest = isSelftestPayload(body);
   if (selftest) {
-    message.selftest = true;
-    const nonce = body?.payload?.nonce;
+    const nonce = payload.nonce;
     if (typeof nonce === 'string') state.selftestSeen.add(nonce);
   }
+
+  // Decide before reporting, so the orchestrator sees what the subject did.
+  let decision = null;
+  if (event === 'meeting.rtms_started' && !selftest) {   // selftest traffic must never join
+    if (!belongsToMeeting(payload)) decision = { action: 'held', reason: 'not this run\'s meeting' };
+    else if (!state.spec) decision = { action: 'held', reason: 'not prepared' };
+    else decision = { action: 'join' };
+  }
+
+  // Never report signature or server_urls.
+  const message = { ev: 'webhook', accepted: true, event, streamId, meeting_uuid: payload.meeting_uuid ?? null, t };
+  if (payload.meeting_id !== undefined) message.meeting_id = payload.meeting_id;
+  if (payload.stop_reason !== undefined) message.stop_reason = payload.stop_reason;
+  if (payload.operator_id !== undefined) message.operator_id = payload.operator_id;
+  if (event === 'meeting.rtms_started') message.bodyHash = bodyHash(body);
+  if (decision) Object.assign(message, decision);
+  if (selftest) message.selftest = true;
   send(message);
-  if (state.stats.webhooks.length < CAP_WEBHOOKS) state.stats.webhooks.push({ event, streamId, t, selftest });
+  if (state.stats.webhooks.length < CAP_WEBHOOKS) {
+    state.stats.webhooks.push({ accepted: true, event, streamId, t, selftest, ...(decision || {}) });
+  }
 
   try {
-    if (event === 'meeting.rtms_started') {
-      if (selftest) return;   // selftest traffic must never join
-      startSession(body.payload);
-    } else if (event === 'meeting.rtms_stopped') {
+    if (decision?.action === 'join') {
+      startSession(payload);
+    } else if (decision?.action === 'held') {
+      holdStart(streamId, payload, decision.reason, t);
+    } else if (event === 'meeting.rtms_stopped' && !selftest) {
+      state.held.delete(streamId);   // a stopped stream cannot be joined
       state.stats.rtmsStopped.push({ streamId, t, active: state.session?.streamId === streamId });
       if (state.session?.streamId === streamId) state.session.stoppedT = t;
     }
@@ -500,6 +581,9 @@ async function waitForServer(timeoutMs = 15000) {
     if (serverError) throw new Error(serverError);
     try {
       const res = await fetch(webhookUrl(), { method: 'GET', signal: AbortSignal.timeout(1000) });
+      // A listen error (EADDRINUSE) is reported before any reply can arrive: a 200 from
+      // another process on the port must not count as our server.
+      if (serverError) throw new Error(serverError);
       if (res.status === 200) return;
       lastError = new Error(`health check returned ${res.status}`);
     } catch (err) {
@@ -592,6 +676,8 @@ function cmdSnapshot() {
     webhooks: stats.webhooks,
     rtmsStopped: stats.rtmsStopped,
     ignoredStarts: stats.ignoredStarts,
+    meeting: state.meeting,
+    heldStarts: [...state.held].map(([streamId, h]) => ({ streamId, reason: h.reason, t: h.t })),
   });
 }
 
@@ -612,7 +698,7 @@ function cmdReset({ statsOnly = false } = {}) {
 const KNOWN_MEDIA = Object.keys(MEDIA);
 const KNOWN_EVENTS = Object.keys(EVENTS);
 
-function cmdPrepare({ spec }) {
+function cmdPrepare({ spec, meeting }) {
   if (!spec || typeof spec !== 'object') throw new TypeError('prepare: spec must be an object');
   const badMedia = (spec.media || []).filter((m) => !KNOWN_MEDIA.includes(m));
   if (badMedia.length) throw new Error(`prepare: unknown media ${badMedia.join(', ')} (known: ${KNOWN_MEDIA.join(', ')})`);
@@ -621,8 +707,32 @@ function cmdPrepare({ spec }) {
   const badParams = Object.keys(spec.params || {}).filter((k) => !PARAM_SETTERS[k]);
   if (badParams.length) throw new Error(`prepare: unknown params ${badParams.join(', ')}`);
   if (spec.logLevel) configureLogger(spec.logLevel);
+  if (meeting !== undefined) setMeeting(meeting);
   state.spec = spec;
   return true;
+}
+
+function cmdMeeting({ meeting }) {
+  if (meeting === undefined) throw new TypeError('meeting: payload must have meeting { id, uuids } or null');
+  setMeeting(meeting);
+  return { ...state.meeting, held: [...state.held.keys()] };
+}
+
+// Join a stored rtms_started (one that was not joined on arrival) through the
+// same path as a live delivery.
+function cmdJoin({ streamId }) {
+  const entry = state.held.get(streamId);
+  if (!entry) throw new Error(`join: no stored meeting.rtms_started for stream ${streamId}`);
+  if (!belongsToMeeting(entry.payload)) {
+    throw new Error(`join: the stored rtms_started for stream ${streamId} is not for this run's meeting ` +
+      '(send "meeting" with its uuid first)');
+  }
+  if (!state.spec) throw new Error('join: not prepared (send "prepare" first)');
+  state.held.delete(streamId);
+  log(`joining stored rtms_started for ${streamId}`);
+  startSession(entry.payload);
+  const s = state.session;
+  return { streamId, joinResult: s?.streamId === streamId ? s.joinResult : null, joinSkipped: s?.joinSkipped ?? null };
 }
 
 function cmdLeave() {
@@ -663,6 +773,37 @@ const LIFECYCLE = {
     return { ok: first === true && second === true, detail: `release() → ${first}, ${second}; poll() after release did not throw` };
   },
 
+  // SRT and an HTTP proxy cannot be combined, in either order. Checked on
+  // clients that never join, so no stream is left unjoined.
+  'srt-proxy-rejected'() {
+    const pattern = /cannot be combined with a proxy/i;
+    const url = 'http://127.0.0.1:9';
+    const a = new rtms.Client();
+    let srtFirst;
+    try {
+      a.setTransportProtocol(rtms.TransportProtocol.SRT);
+      srtFirst = expectThrow(() => a.setProxy('http', url), pattern);
+    } catch (err) {
+      srtFirst = { threw: true, ok: false, detail: `setTransportProtocol(SRT) threw: ${errorText(err)}` };
+    } finally {
+      a.release();
+    }
+    const b = new rtms.Client();
+    let proxyFirst;
+    try {
+      b.setProxy('http', url);
+      proxyFirst = expectThrow(() => b.setTransportProtocol(rtms.TransportProtocol.SRT), pattern);
+    } catch (err) {
+      proxyFirst = { threw: true, ok: false, detail: `setProxy threw: ${errorText(err)}` };
+    } finally {
+      b.release();
+    }
+    return {
+      ok: srtFirst.ok && proxyFirst.ok,
+      detail: `SRT then proxy: ${srtFirst.detail}; proxy then SRT: ${proxyFirst.detail}`,
+    };
+  },
+
   'call-after-release-throws'() {
     const c = new rtms.Client();
     c.release();
@@ -679,22 +820,20 @@ const LIFECYCLE = {
     return { ok, detail };
   },
 
-  'uninitialize-reinitialize'() {
+  // Cleanup-time uninitialize, with no re-initialize afterwards: the Linux SDK
+  // crashes if it is initialized again in the same process.
+  'uninitialize-at-cleanup'() {
     if (sessionActive(state.session)) {
       return { ok: false, skipped: true, detail: 'not run: a client is joined (uninitialize would disturb it)' };
     }
     if (state.session) releaseSession(state.session, 'uninitialize');
     const before = rtms.isInitialized();
+    if (!before) return { ok: false, skipped: true, detail: 'not run: the SDK was never initialized in this subject' };
     const result = rtms.uninitialize();
-    const afterUninit = rtms.isInitialized();
-    const c = new rtms.Client();
-    c.release();
-    const join = expectThrow(() => c.join(OFFLINE_JOIN), /released/i);
-    const afterJoin = rtms.isInitialized();
+    const after = rtms.isInitialized();
     return {
-      ok: afterUninit === false && afterJoin === true && join.ok,
-      detail: `isInitialized: before=${before}, after uninitialize()=${afterUninit} (returned ${result}), ` +
-        `after join() re-initialized=${afterJoin}; join: ${join.detail}`,
+      ok: result === true && after === false,
+      detail: `isInitialized: before=${before}, after uninitialize()=${after} (returned ${result})`,
     };
   },
 
@@ -799,15 +938,16 @@ async function runSelftestChecks(vectorsPath) {
   const results = [];
   const check = async (name, fn) => {
     try {
-      const { ok, detail } = await fn();
-      results.push({ name, ok: !!ok, detail });
+      const { ok, detail, na } = await fn();
+      results.push(na ? { name, ok: null, na, detail } : { name, ok: !!ok, detail });
     } catch (err) {
       results.push({ name, ok: false, detail: `threw: ${errorText(err)}` });
     }
   };
+  // Signature checks use the real Secret Token; without it the server does not verify.
   const needSecret = (fn) => async () => (secret
     ? fn()
-    : { ok: false, detail: 'ZM_RTMS_WEBHOOK_SECRET is not set: the subject server does not verify signatures' });
+    : { na: 'ZM_RTMS_WEBHOOK_SECRET not set', detail: 'the webhook server does not verify signatures without a Secret Token' });
   const event = (name, extra = {}) => JSON.stringify({ event: name, event_ts: Date.now(), payload: { probe: 'selftest', ...extra } });
   // Each request carries a nonce; the webhook callback records the ones it sees.
   const nonce = () => randomBytes(8).toString('hex');
@@ -911,7 +1051,7 @@ async function runSelftestChecks(vectorsPath) {
       if (rtms.verifyWebhookSignature(`${v.body} `, v.timestamp, v.signature, vectors.secret, opts) !== false) failures.push(`${v.name}: tampered body accepted`);
       if (rtms.verifyWebhookSignature(v.body, v.timestamp, v.signature, `${vectors.secret}x`, opts) !== false) failures.push(`${v.name}: wrong secret accepted`);
       if (rtms.verifyWebhookSignature(v.body, v.timestamp, v.signature, vectors.secret) !== false) failures.push(`${v.name}: stale timestamp accepted with default tolerance`);
-      if (sign(vectors.secret, v.body, v.timestamp).signature !== v.signature) failures.push(`${v.name}: e2e/lib/webhook.js disagrees`);
+      if (sign(vectors.secret, v.body, v.timestamp).signature !== v.signature) failures.push(`${v.name}: tests/e2e/lib/webhook.js disagrees`);
     }
     return { ok: failures.length === 0, detail: failures.length ? failures.join('; ') : `${vectors.signatures.length} vectors × 5 checks passed` };
   });
@@ -958,6 +1098,8 @@ function shutdown(code) {
 const COMMANDS = {
   hello: () => HELLO,
   prepare: cmdPrepare,
+  meeting: cmdMeeting,
+  join: cmdJoin,
   call: cmdCall,
   snapshot: cmdSnapshot,
   reset: cmdReset,

@@ -5,28 +5,31 @@ import { pass, fail, notExercised, na } from '../lib/expect.js';
 import { redact } from '../lib/redact.js';
 
 const JOIN_OK = 0;
-const OFFLINE_CHECKS = ['release-idempotent', 'call-after-release-throws', 'uninitialize-reinitialize'];
+const OFFLINE_CHECKS = ['release-idempotent', 'call-after-release-throws', 'uninitialize-at-cleanup'];
 // Run last, in its own request: if uninitialize() blocks, only this check is
 // lost and the runner replaces the unresponsive subject before the next scenario.
-const LAST_CHECK = 'uninitialize-reinitialize';
+// The SDK is not initialized again in that process (the Linux SDK crashes on
+// re-initialize), so the next scenario always gets a fresh subject.
+const LAST_CHECK = 'uninitialize-at-cleanup';
 const TIERS = [
   { tier: 'eventloop', required: true },
-  { tier: 'pool', required: false },
+  { tier: 'pool', required: true },
   { tier: 'executor', required: true },
   { tier: 'async', required: true },
 ];
 // Thread names the Python subject's tiers deliver audio callbacks on
-// (see e2e/probes/python_probe.py).
+// (see tests/e2e/probes/python_probe.py).
 const TIER_THREADS = {
   eventloop: /^rtms-eventloop$/,
-  pool: /^rtms-pool-\d+$/,
+  pool: /^rtms-pool$/,
   executor: /^rtms-executor_\d+$/,
   async: /^rtms-asyncio$/,
 };
 // Needs a joined client, so it runs while stream A is live.
 const JOINED_CHECK = 'options-after-join-throws';
 const TIER_STREAM_MS = 12000;
-// The Python subject may only switch tiers in a fresh process.
+// The SDK binds to the thread that initializes it, so each Python tier gets a
+// fresh subject process; the subject may also decline a tier switch itself.
 const NEEDS_FRESH_SUBJECT = /fresh|restart|new (subject|process)|already (running|initiali[sz]ed|started)|cannot (change|switch)/i;
 
 const runs = new WeakMap();
@@ -81,12 +84,17 @@ async function ensureSubject(ctx, label) {
   await ctx.restartSubject();
 }
 
+// Replaces the subject so the next step is the first user of the SDK in its process.
+async function freshSubject(ctx, label) {
+  (state(ctx).restarts ??= []).push(`before ${label}: fresh subject`);
+  await ctx.restartSubject();
+}
+
 async function tierStream(ctx, tier) {
   const record = {};
   state(ctx).tiers[tier] = record;
   try {
-    await ensureSubject(ctx, `tier ${tier}`);
-    await ctx.subject.request('reset');
+    await freshSubject(ctx, `tier ${tier}`);
     await ctx.subject.request('prepare', { spec: streamSpec('lifecycle', { tier }) });
   } catch (err) {
     const text = clean(ctx, message(err));
@@ -176,9 +184,8 @@ export default {
       await runChecks(checks);
     };
 
-    // Streams and tiers first. The Python offline checks use clients on a side
-    // thread, and a later join on another thread can crash the darwin SDK;
-    // tier-eventloop is the check that covers that case.
+    // Streams and tiers first. The Python offline checks initialize the SDK on
+    // their own thread, so each tier, and the offline checks, get a fresh subject.
     st.streamA = await restartStream(ctx, 'A', () => runChecks([JOINED_CHECK]));
     st.streamB = await restartStream(ctx, 'B');
 
@@ -186,8 +193,16 @@ export default {
       for (const { tier } of TIERS) await tierStream(ctx, tier);
     }
 
+    if (ctx.lang === 'python') await freshSubject(ctx, 'offline checks');
     await offline(OFFLINE_CHECKS.filter((name) => name !== LAST_CHECK));
+    // uninitialize() must run on the thread that initialized the SDK, and each
+    // lifecycle request runs on a new thread, so this check gets its own subject.
+    if (ctx.lang === 'python') await freshSubject(ctx, LAST_CHECK);
     await offline([LAST_CHECK]);
+    // The SDK is uninitialized in this subject: the next scenario needs a fresh one.
+    await freshSubject(ctx, 'next scenario').catch((err) => {
+      (state(ctx).restarts ??= []).push(`after ${LAST_CHECK}: restart failed: ${clean(ctx, message(err))}`);
+    });
     ctx.note('lifecycle checks', clean(ctx, { results: st.lifecycle, errors: st.lifecycleErrors, restarts: st.restarts }));
   },
 

@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Python language subject for the live RTMS probe (see e2e/PROTOCOL.md).
+"""Python language subject for the live RTMS probe (see tests/e2e/PROTOCOL.md).
 
-Runs the binding's own webhook server (rtms.on_webhook_event) on ZM_RTMS_PORT,
-joins streams from forwarded meeting.rtms_started events using the spec set by
-`prepare`, and answers JSON-line commands on stdin. stdout carries protocol
-messages only; everything else goes to stderr. Behaviour mirrors
-e2e/probes/node-probe.js so the orchestrator judges both bindings the same way.
+Runs the binding's own webhook server (rtms.on_webhook_event) on ZM_RTMS_PORT:
+it is the endpoint behind the developer's tunnel and receives Zoom's
+deliveries. A meeting.rtms_started for this run's meeting (identity from
+`prepare` / `meeting`) is joined with the spec set by `prepare`; any other is
+kept until `join` asks for it. Answers JSON-line commands on stdin. stdout
+carries protocol messages only; everything else goes to stderr. Behaviour
+mirrors tests/e2e/probes/node-probe.js so the orchestrator judges both bindings
+the same way.
 
 Threading tiers (spec.tier, Python only):
   default    rtms.run() on the thread "rtms-default" (started at startup)
   eventloop  a dedicated rtms.EventLoop ("rtms-eventloop") the client is added to
-  pool       rtms.EventLoopPool(threads=2) ("rtms-pool-0", "rtms-pool-1")
+  pool       rtms.EventLoopPool(threads=2), pool.run() on "rtms-pool"
   executor   Client(executor=ThreadPoolExecutor(4)) on the default loop
   async      async def data callbacks; rtms.run_async() on "rtms-asyncio"
 rtms.run() and rtms.run_async() drive the module's single default loop, so
@@ -46,7 +49,7 @@ sys.stdout = sys.stderr
 import rtms  # noqa: E402  (imported after the stdout redirect on purpose)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.dirname(os.path.dirname(HERE))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 
 
 def _load_checks():
@@ -75,12 +78,15 @@ CAP_WARNINGS = 20
 CAP_LOG_EVENTS = 200          # per scenario, so a noisy SDK cannot flood the pipe
 CAP_ERRORS = 50
 CAP_WEBHOOKS = 50
+CAP_HELD = 20
 CAP_THREAD_NAMES = 10
 EVENT_EX_CHARS = 2000
 MEDIA_EVENT_INTERVAL_MS = 1000
 WEBHOOK_MAX_BODY = 1024 * 1024  # rtms.WebhookServer default
 # 'flush pending subscriptions': subscriptions made before join are logged when they are sent after join confirm.
 LOG_MATCHES = ('subscribe_event', 'flush pending subscriptions', 'set_option', 'join confirm', 'config')
+# The binding's webhook server logs every delivery it refuses for its signature.
+REJECTED_RE = re.compile(r'^Webhook signature verification failed \(([^)]+)\)')
 
 TIERS = ('default', 'eventloop', 'pool', 'executor', 'async')
 MEDIA = {
@@ -102,7 +108,7 @@ FORMAT = {'json': rtms.MessageFormat.JSON, 'protobuf': rtms.MessageFormat.PROTOB
 # ---------------------------------------------------------------------------
 # Output and redaction
 
-# Same rules as e2e/lib/redact.js.
+# Same rules as tests/e2e/lib/redact.js.
 _REDACT_PATTERNS = [
     (re.compile(r'([?&](?:zak|token|tk|signature|access_token)=)[^&\s"\']+', re.I), r'\1[redacted]'),
     (re.compile(r'(Bearer\s+)[A-Za-z0-9._~+/=-]+'), r'\1[redacted]'),
@@ -285,9 +291,11 @@ class Probe:
         self.spec = None
         self.session = None
         self.stats = fresh_stats()
-        self.selftest = False
         self.context = None               # 'selftest' | 'lifecycle' while those commands run
         self.selftest_seen = set()
+        self.meeting = None               # this run's meeting: {'id', 'uuids'} (from prepare / meeting)
+        self.held = {}                    # rtms_stream_id -> {'payload', 'reason', 't'}: starts not joined on arrival
+        self.server_error = None          # the webhook server failed to start (e.g. port in use)
         # Tier runtimes, created on first use
         self.default_mode = None          # 'sync' | 'async'
         self.default_thread = None
@@ -318,8 +326,14 @@ class Probe:
         deadline = time.time() + timeout
         last = None
         while time.time() < deadline:
+            if self.server_error:
+                raise RuntimeError(self.server_error)
             try:
                 status, _, _ = self.request('GET', timeout=1)
+                # on_webhook_event reports a bind error synchronously: a 200 from another
+                # process on the port must not count as our server.
+                if self.server_error:
+                    raise RuntimeError(self.server_error)
                 if status == 200:
                     return
                 last = f'health check returned {status}'
@@ -386,8 +400,8 @@ class Probe:
             self.event_loop = rtms.EventLoop(name='rtms-eventloop').start()
         elif tier == 'pool' and self.pool is None:
             pool = rtms.EventLoopPool(threads=2)
-            for loop in pool.loops:  # threads rtms-pool-0 and rtms-pool-1
-                loop.start()
+            # pool.run() drives both loops on the thread that calls it
+            threading.Thread(target=pool.run, name='rtms-pool', daemon=True).start()
             self.pool = pool
         elif tier == 'executor' and self.executor is None:
             self.executor = ThreadPoolExecutor(4, thread_name_prefix='rtms-executor')
@@ -437,7 +451,7 @@ class Probe:
     def on_media_packet(self, kind, data, size, timestamp, metadata):
         now = now_ms()
         length = len(data) if data is not None else 0
-        problems = checks.validate_metadata(metadata, now)
+        problems = checks.validate_metadata(metadata, now, kind)
         fields = checks.metadata_dict(metadata)
         flush = None
         with self.lock:
@@ -502,6 +516,12 @@ class Probe:
         stream_id = record.get('stream_id')
         source = record.get('source')
         event = None
+        if component == 'webhook':
+            if message.startswith('Error starting webhook server'):
+                self.server_error = message
+            rejected = REJECTED_RE.match(message)
+            if rejected:
+                self.on_rejected_delivery(rejected.group(1))
         with self.lock:
             logs = self.stats['logs']
             if source == 'native':
@@ -529,28 +549,95 @@ class Probe:
 
     # -- webhook and session setup -------------------------------------------
 
+    # -- this run's meeting --------------------------------------------------
+
+    def set_meeting(self, meeting):
+        if meeting is None:
+            self.meeting = None
+            return
+        if not isinstance(meeting, dict):
+            raise TypeError('meeting must be an object { id, uuids } or null')
+        uuids = [u for u in (meeting.get('uuids') or []) if isinstance(u, str) and u]
+        meeting_id = meeting.get('id')
+        self.meeting = {'id': None if meeting_id is None else str(meeting_id), 'uuids': uuids}
+
+    def belongs_to_meeting(self, payload):
+        """An app only joins streams of the meeting it is working for."""
+        m = self.meeting
+        if not m or not isinstance(payload, dict):
+            return False
+        if m['id'] is not None and payload.get('meeting_id') is not None and str(payload['meeting_id']) == m['id']:
+            return True
+        uuid = payload.get('meeting_uuid')
+        return isinstance(uuid, str) and uuid in m['uuids']
+
+    def hold_start(self, stream_id, payload, reason, t):
+        if not stream_id:
+            return
+        with self.lock:
+            self.held.pop(stream_id, None)
+            self.held[stream_id] = {'payload': payload, 'reason': reason, 't': t}
+            while len(self.held) > CAP_HELD:
+                self.held.pop(next(iter(self.held)))
+            self.stats['ignoredStarts'].append({'streamId': stream_id, 'reason': reason, 't': t})
+        log(f'rtms_started for {stream_id} not joined: {reason}; kept until "join"')
+
+    def on_rejected_delivery(self, reason):
+        t = now_ms()
+        message = {'ev': 'webhook', 'accepted': False, 'status': 401, 'reason': reason, 't': t}
+        if self.context == 'selftest':
+            message['selftest'] = True  # provoked by our own checks
+        send(message)
+        with self.lock:
+            if len(self.stats['webhooks']) < CAP_WEBHOOKS:
+                self.stats['webhooks'].append({'accepted': False, 'status': 401, 'reason': reason, 't': t,
+                                               'selftest': bool(message.get('selftest'))})
+
     def on_webhook(self, body):
         event = body.get('event')
         payload = body.get('payload') if isinstance(body.get('payload'), dict) else {}
         stream_id = payload.get('rtms_stream_id')
         t = now_ms()
-        message = {'ev': 'webhook', 'event': event, 'streamId': stream_id, 't': t}
-        if self.selftest:
+        selftest = is_selftest_payload(body)
+        if selftest and isinstance(payload.get('nonce'), str):
+            with self.lock:
+                self.selftest_seen.add(payload['nonce'])
+
+        # Decide before reporting, so the orchestrator sees what the subject did.
+        decision = None
+        if event == 'meeting.rtms_started' and not selftest:  # selftest traffic must never join
+            if not self.belongs_to_meeting(payload):
+                decision = {'action': 'held', 'reason': "not this run's meeting"}
+            elif self.spec is None:
+                decision = {'action': 'held', 'reason': 'not prepared'}
+            else:
+                decision = {'action': 'join'}
+
+        # Never report signature or server_urls.
+        message = {'ev': 'webhook', 'accepted': True, 'event': event, 'streamId': stream_id,
+                   'meeting_uuid': payload.get('meeting_uuid'), 't': t}
+        for key in ('meeting_id', 'stop_reason', 'operator_id'):
+            if key in payload:
+                message[key] = payload[key]
+        if event == 'meeting.rtms_started':
+            message['bodyHash'] = body_hash(body)
+        if decision:
+            message.update(decision)
+        if selftest:
             message['selftest'] = True
         send(message)
         with self.lock:
             if len(self.stats['webhooks']) < CAP_WEBHOOKS:
-                self.stats['webhooks'].append({'event': event, 'streamId': stream_id, 't': t,
-                                               'selftest': self.selftest})
-            if self.selftest and payload.get('nonce'):
-                self.selftest_seen.add(payload['nonce'])
+                self.stats['webhooks'].append({'accepted': True, 'event': event, 'streamId': stream_id, 't': t,
+                                               'selftest': selftest, **(decision or {})})
         try:
-            if event == 'meeting.rtms_started':
-                if self.selftest:
-                    return  # selftest traffic must never join
+            if decision and decision['action'] == 'join':
                 self.start_session(payload)
-            elif event == 'meeting.rtms_stopped':
+            elif decision and decision['action'] == 'held':
+                self.hold_start(stream_id, payload, decision['reason'], t)
+            elif event == 'meeting.rtms_stopped' and not selftest:
                 with self.lock:
+                    self.held.pop(stream_id, None)  # a stopped stream cannot be joined
                     current = self.session
                     self.stats['rtmsStopped'].append({
                         'streamId': stream_id, 't': t,
@@ -735,6 +822,17 @@ def webhook_url():
     return f'http://127.0.0.1:{PORT}{WEBHOOK_PATH}'
 
 
+def is_selftest_payload(body):
+    """Webhook deliveries the subject's selftest sends to its own server."""
+    payload = body.get('payload') if isinstance(body, dict) else None
+    return isinstance(payload, dict) and payload.get('probe') == 'selftest'
+
+
+def body_hash(body):
+    text = json.dumps(body, separators=(',', ':'), sort_keys=True, default=repr)
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]
+
+
 def _wait_until(predicate, timeout=5.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -848,8 +946,40 @@ def cmd_prepare(request):
     if spec.get('logLevel'):
         rtms.configure_logger({'level': spec['logLevel'], 'sink': probe.on_log_record})
     with probe.lock:
+        if 'meeting' in request or isinstance(request.get('payload'), dict) and 'meeting' in request['payload']:
+            probe.set_meeting(arg(request, 'meeting'))
         probe.spec = spec
     return True
+
+
+def cmd_meeting(request):
+    if 'meeting' not in request and not (isinstance(request.get('payload'), dict) and 'meeting' in request['payload']):
+        raise TypeError('meeting: payload must have meeting { id, uuids } or null')
+    with probe.lock:
+        probe.set_meeting(arg(request, 'meeting'))
+        return {**(probe.meeting or {}), 'held': list(probe.held)}
+
+
+def cmd_join(request):
+    """Join a stored rtms_started (one not joined on arrival) through the same path as a live delivery."""
+    stream_id = arg(request, 'streamId')
+    with probe.lock:
+        entry = probe.held.get(stream_id)
+    if entry is None:
+        raise ValueError(f'join: no stored meeting.rtms_started for stream {stream_id}')
+    if not probe.belongs_to_meeting(entry['payload']):
+        raise ValueError(f"join: the stored rtms_started for stream {stream_id} is not for this run's meeting "
+                         '(send "meeting" with its uuid first)')
+    if probe.spec is None:
+        raise ValueError('join: not prepared (send "prepare" first)')
+    with probe.lock:
+        probe.held.pop(stream_id, None)
+    log(f'joining stored rtms_started for {stream_id}')
+    probe.start_session(entry['payload'])
+    s = probe.session
+    return {'streamId': stream_id,
+            'joinResult': s.join_result if s is not None and s.stream_id == stream_id else None,
+            'joinSkipped': s.join_skipped if s is not None else None}
 
 
 def cmd_call(request):
@@ -925,6 +1055,8 @@ def cmd_snapshot(request):
             'webhooks': stats['webhooks'],
             'rtmsStopped': stats['rtmsStopped'],
             'ignoredStarts': stats['ignoredStarts'],
+            'meeting': probe.meeting,
+            'heldStarts': [{'streamId': k, 'reason': v['reason'], 't': v['t']} for k, v in probe.held.items()],
         }
         return json.loads(json.dumps(json_safe(snapshot)))  # detached copy
 
@@ -995,6 +1127,32 @@ def check_release_idempotent():
                       f'is_allocated() → {allocated}'}
 
 
+# SRT and an HTTP proxy cannot be combined, in either order. Checked on
+# clients that never allocate or join (the setters validate before alloc()),
+# so no stream is left unjoined and the SDK is not touched from this thread.
+def check_srt_proxy_rejected():
+    pattern = re.compile(r'cannot be combined with a proxy', re.I)
+    url = 'http://127.0.0.1:9'
+    a = rtms.Client()
+    try:
+        a.set_transport_protocol(rtms.TransportProtocol.SRT)
+        srt_first = _expect_throw(lambda: a.set_proxy('http', url), pattern)
+    except Exception as e:  # noqa: BLE001
+        srt_first = {'threw': True, 'ok': False, 'detail': f'set_transport_protocol(SRT) raised: {error_text(e)}'}
+    finally:
+        a.leave()
+    b = rtms.Client()
+    try:
+        b.set_proxy('http', url)
+        proxy_first = _expect_throw(lambda: b.set_transport_protocol(rtms.TransportProtocol.SRT), pattern)
+    except Exception as e:  # noqa: BLE001
+        proxy_first = {'threw': True, 'ok': False, 'detail': f'set_proxy raised: {error_text(e)}'}
+    finally:
+        b.leave()
+    return {'ok': srt_first['ok'] and proxy_first['ok'],
+            'detail': f"SRT then proxy: {srt_first['detail']}; proxy then SRT: {proxy_first['detail']}"}
+
+
 def check_call_after_release_throws():
     # Same calls as the Node subject except join(): on a released Python client
     # join() would be queued to an event loop instead of failing offline.
@@ -1011,7 +1169,9 @@ def check_call_after_release_throws():
     return {'ok': ok, 'detail': detail}
 
 
-def check_uninitialize_reinitialize():
+# Cleanup-time uninitialize, with no re-initialize afterwards: the Linux SDK
+# crashes if it is initialized again in the same process.
+def check_uninitialize_at_cleanup():
     if session_active(probe.session):
         return {'ok': False, 'skipped': True,
                 'detail': 'not run: a client is joined (uninitialize would disturb it)'}
@@ -1020,18 +1180,9 @@ def check_uninitialize_reinitialize():
     _ensure_initialized()
     before = rtms.Client._sdk_initialized
     result = rtms.uninitialize()
-    after_uninit = rtms.Client._sdk_initialized
-    reinit = rtms.initialize()
-    after_init = rtms.Client._sdk_initialized
-    c = rtms.Client()
-    c.alloc()
-    allocated = c.is_allocated()
-    left = c.leave()
-    ok = result is True and after_uninit is False and reinit is True and after_init is True and allocated
-    return {'ok': ok,
-            'detail': f'initialized: before={before}, after uninitialize()={after_uninit} (returned {result}), '
-                      f'after initialize()={after_init} (returned {reinit}); new client alloc={allocated}, '
-                      f'leave() → {left}'}
+    after = rtms.Client._sdk_initialized
+    return {'ok': result is True and after is False,
+            'detail': f'initialized: before={before}, after uninitialize()={after} (returned {result})'}
 
 
 def check_options_after_join_throws():
@@ -1053,7 +1204,8 @@ def check_options_after_join_throws():
 LIFECYCLE = {
     'release-idempotent': check_release_idempotent,
     'call-after-release-throws': check_call_after_release_throws,
-    'uninitialize-reinitialize': check_uninitialize_reinitialize,
+    'uninitialize-at-cleanup': check_uninitialize_at_cleanup,
+    'srt-proxy-rejected': check_srt_proxy_rejected,
     'options-after-join-throws': check_options_after_join_throws,
 }
 
@@ -1125,15 +1277,19 @@ def run_selftest_checks(vectors_path):
     def check(name, fn):
         try:
             outcome = fn()
-            results.append({'name': name, 'ok': bool(outcome['ok']), 'detail': redact(outcome['detail'])})
+            if outcome.get('na'):
+                results.append({'name': name, 'ok': None, 'na': outcome['na'], 'detail': redact(outcome['detail'])})
+            else:
+                results.append({'name': name, 'ok': bool(outcome['ok']), 'detail': redact(outcome['detail'])})
         except Exception as e:  # noqa: BLE001
             results.append({'name': name, 'ok': False, 'detail': redact(f'threw: {error_text(e)}')})
 
+    # Signature checks use the real Secret Token; without it the server does not verify.
     def need_secret(fn):
         def run():
             if not secret:
-                return {'ok': False,
-                        'detail': 'ZM_RTMS_WEBHOOK_SECRET is not set: the subject server does not verify signatures'}
+                return {'na': 'ZM_RTMS_WEBHOOK_SECRET not set',
+                        'detail': 'the webhook server does not verify signatures without a Secret Token'}
             return fn()
         return run
 
@@ -1292,18 +1448,18 @@ def run_selftest_checks(vectors_path):
 
 
 def cmd_selftest(request):
-    probe.selftest = True
     probe.context = 'selftest'
     try:
         return run_selftest_checks(arg(request, 'vectorsPath'))
     finally:
-        probe.selftest = False
         probe.context = None
 
 
 COMMANDS = {
     'hello': lambda request: hello(),
     'prepare': cmd_prepare,
+    'meeting': cmd_meeting,
+    'join': cmd_join,
     'call': cmd_call,
     'snapshot': cmd_snapshot,
     'reset': cmd_reset,

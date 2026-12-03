@@ -1,5 +1,5 @@
 // Browser bots: guests that join the desktop-hosted meeting with the Zoom
-// Meeting SDK for Web (Client View, e2e/web/bot.html) and send media into it.
+// Meeting SDK for Web (Client View, tests/e2e/web/bot.html) and send media into it.
 // RTMS needs the host on the desktop client; the bots only produce audio
 // (scripted speech from a fake microphone file), video (Chrome's fake
 // camera), chat and screen share for RTMS to stream.
@@ -9,7 +9,7 @@
 // except ensureJoined(), which throws when no bot could join.
 
 import { chromium } from 'playwright';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { redact } from './redact.js';
@@ -130,6 +130,7 @@ export class Bots {
     const page = await slot.context.newPage();
     slot.console = [];
     const remember = (line) => {
+      if (/telemetry\.zoom\.us/i.test(line)) return;   // analytics beacons blocked by CORS: not bot errors
       slot.console.push(line.slice(0, 300));
       if (slot.console.length > 30) slot.console.shift();
     };
@@ -159,6 +160,21 @@ export class Bots {
     try {
       if (!slot.page || slot.page.isClosed()) return null;
       return await withTimeout(slot.page.evaluate(() => window.e2eBot?.state() ?? null), 5000, 'state');
+    } catch {
+      return null;
+    }
+  }
+
+  // The bot page's state and SDK event log, for diagnosing joins.
+  async saveEvents(i, action) {
+    const st = await this.pageState(this.slots[i]);
+    if (!st) return null;
+    try {
+      const dir = path.join(this.outDir, 'screenshots');
+      await mkdir(dir, { recursive: true });
+      const file = path.join(dir, `${botSlug(i)}-${action}-state.json`);
+      await writeFile(file, `${JSON.stringify(redact(st, this.secrets), null, 2)}\n`);
+      return file;
     } catch {
       return null;
     }
@@ -263,13 +279,22 @@ export class Bots {
     if (st?.video !== 'on') await this.clickFirst(page, SELECTORS.startVideo);
     st = (await this.waitState(slot, (s) => s.audio === 'unmuted' && s.video === 'on', this.ms(8000))) || (await this.pageState(slot)) || st;
 
-    slot.joined = true;
     slot.userId = result?.userId ?? st?.userId ?? null;
+    await this.saveEvents(i, 'join');
+    // A guest in the waiting room is not in the meeting: it sends no media and RTMS does not see it.
+    if (st?.waitingRoom) {
+      slot.joined = false;
+      return {
+        ok: false,
+        detail: 'was placed in the waiting room, so it is not in the meeting ' +
+          '(Waiting Room is on for this meeting: turn off Waiting Room for the host user)',
+      };
+    }
+    slot.joined = true;
     const media = `audio ${st?.audio ?? 'unknown'}, video ${st?.video ?? 'unknown'}`;
     const problems = [];
     if (st?.audio !== 'unmuted') problems.push('audio not unmuted');
     if (st?.video !== 'on') problems.push('video not on');
-    if (st?.waitingRoom) problems.push('was placed in the waiting room');
     if (problems.length) await this.screenshot(i, 'join-media');
     return {
       ok: true,
@@ -294,7 +319,7 @@ export class Bots {
     const results = await Promise.all(this.slots.slice(0, want).map(async (slot, i) => {
       if (slot.joined) {
         const st = await this.pageState(slot);
-        if (st?.joined) return { ok: true, detail: `${slot.name}: already joined` };
+        if (st?.joined && !st.waitingRoom) return { ok: true, detail: `${slot.name}: already joined` };
         slot.joined = false;
       }
       return this.run(i, 'join', () => this.joinBot(i));
@@ -354,7 +379,7 @@ export class Bots {
       const left = slot.joined ? await this.leaveBot(slot) : { detail: 'was not joined' };
       await sleep(this.ms(2000));
       const joined = await this.joinBot(i);
-      return { ok: joined.ok, detail: `${left.detail}; re${joined.detail}` };
+      return { ok: joined.ok, detail: `${left.detail}; ${joined.ok ? `re${joined.detail}` : `rejoin: ${joined.detail}`}` };
     });
   }
 
@@ -430,11 +455,17 @@ export class Bots {
       let st = await this.pageState(slot);
       if (st?.video === target) return { ok: true, detail: `camera already ${target}` };
       const clicked = await this.clickFirst(slot.page, on ? SELECTORS.startVideo : SELECTORS.stopVideo);
-      if (!clicked) return { ok: false, detail: `camera ${target}: toolbar video button not found` };
-      st = await this.waitState(slot, (s) => s.video === target, this.ms(10000));
-      return st
-        ? { ok: true, detail: `camera ${target}` }
-        : { ok: false, detail: `camera ${target}: clicked ${clicked} but the button did not change state` };
+      if (clicked) {
+        st = await this.waitState(slot, (s) => s.video === target, this.ms(6000));
+        if (st) return { ok: true, detail: `camera ${target} (toolbar)` };
+      }
+      // The web client's start/stop video shortcut.
+      await slot.page.bringToFront().catch(() => {});
+      await slot.page.keyboard.press('Alt+V').catch(() => {});
+      st = await this.waitState(slot, (s) => s.video === target, this.ms(6000));
+      if (st) return { ok: true, detail: `camera ${target} (Alt+V)` };
+      await this.screenshot(i, action);
+      return { ok: false, detail: `camera ${target}: neither the toolbar button${clicked ? '' : ' (not found)'} nor Alt+V changed the camera state` };
     });
   }
 

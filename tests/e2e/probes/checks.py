@@ -1,6 +1,6 @@
 """Media packet checks shared by the Python subject (mirrors probes/checks.js).
 
-See e2e/PROTOCOL.md ("snapshot value"). Metadata may be a native
+See tests/e2e/PROTOCOL.md ("snapshot value"). Metadata may be a native
 ``rtms.Metadata`` object or a plain dict with the same camelCase keys.
 Reading a native attribute can raise (e.g. UnicodeDecodeError when the SDK
 hands over a garbage string); such failures are reported as problems.
@@ -63,7 +63,9 @@ def _check_ts(problems, name, value, now_ms):
     return True
 
 
-def validate_metadata(md, now_ms=None):
+def validate_metadata(md, now_ms=None, kind='transcript'):
+    # startTs/endTs mark an utterance's bounds and are only set for transcript
+    # packets; for other media the SDK leaves them unset.
     """Return a list of problems with one packet's metadata (empty when valid)."""
     if now_ms is None:
         now_ms = int(time.time() * 1000)
@@ -92,12 +94,13 @@ def validate_metadata(md, now_ms=None):
     elif user_id is not _ERROR and not _is_int(user_id):
         problems.append(f'userId: not an integer ({user_id!r})')
 
-    start_ts = read('startTs')
-    end_ts = read('endTs')
-    start_ok = start_ts is not _ERROR and _check_ts(problems, 'startTs', start_ts, now_ms)
-    end_ok = end_ts is not _ERROR and _check_ts(problems, 'endTs', end_ts, now_ms)
-    if start_ok and end_ok and end_ts < start_ts:
-        problems.append(f'endTs {end_ts} < startTs {start_ts}')
+    if kind == 'transcript':
+        start_ts = read('startTs')
+        end_ts = read('endTs')
+        start_ok = start_ts is not _ERROR and _check_ts(problems, 'startTs', start_ts, now_ms)
+        end_ok = end_ts is not _ERROR and _check_ts(problems, 'endTs', end_ts, now_ms)
+        if start_ok and end_ok and end_ts < start_ts:
+            problems.append(f'endTs {end_ts} < startTs {start_ts}')
 
     ai = read('aiInterpreter')
     if ai is not None and ai is not _MISSING and ai is not _ERROR:

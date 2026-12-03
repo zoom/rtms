@@ -1,23 +1,26 @@
 // One language subject (Node or Python probe) speaking JSON lines on
-// stdin/stdout. See e2e/PROTOCOL.md "Subject protocol" and "Subject processes".
+// stdin/stdout. See tests/e2e/PROTOCOL.md "Subject protocol" and "Subject processes".
 
 import { spawn, execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { createWriteStream, mkdirSync } from 'node:fs';
+import { closeSync, createWriteStream, existsSync, mkdirSync, openSync, readSync } from 'node:fs';
+import net from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LineReader, encode } from './protocol.js';
 import { redact } from './redact.js';
 
-export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
 const READY_TIMEOUT_MS = { darwin: 60_000, linux: 15 * 60_000 };
 const STDERR_TAIL = 40;
 const EXIT_GRACE_MS = 5_000;
+const PORT_FREE_WAIT_MS = 15_000;   // a container that just exited may hold the port briefly
+const NODE_ADDON = 'build/Release/rtms.node';
 
 const DARWIN_CMD = {
-  node: ['node', ['e2e/probes/node-probe.js']],
-  python: ['.venv/bin/python', ['e2e/probes/python_probe.py']],
+  node: ['node', ['tests/e2e/probes/node-probe.js']],
+  python: ['.venv/bin/python', ['tests/e2e/probes/python_probe.py']],
 };
 
 // Builds run inside the container with output on stderr; then exec the subject.
@@ -25,15 +28,15 @@ const DARWIN_CMD = {
 // dist/py holds several (cibuildwheel); rtms has no runtime dependencies.
 const PY_INSTALL = 'pip install --force-reinstall --quiet --no-index --find-links=dist/py rtms 1>&2';
 const LINUX_CMD = {
-  node: ['test-js', 'task build:js 1>&2 && exec node e2e/probes/node-probe.js'],
+  node: ['test-js', 'task build:js 1>&2 && exec node tests/e2e/probes/node-probe.js'],
   python: ['test-py', `task build:py 1>&2 && task repair:py 1>&2 && ${PY_INSTALL} && ` +
-    'exec python3 e2e/probes/python_probe.py'],
+    'exec python3 tests/e2e/probes/python_probe.py'],
 };
 // RTMS_E2E_SKIP_BUILD: reuse build/Release and dist/py (the container still
 // needs the wheel installed).
 const LINUX_CMD_NO_BUILD = {
-  node: ['test-js', 'exec node e2e/probes/node-probe.js'],
-  python: ['test-py', `${PY_INSTALL} && exec python3 e2e/probes/python_probe.py`],
+  node: ['test-js', 'exec node tests/e2e/probes/node-probe.js'],
+  python: ['test-py', `${PY_INSTALL} && exec python3 tests/e2e/probes/python_probe.py`],
 };
 
 const QUIET_COMMANDS = new Set(['selftest', 'lifecycle']);
@@ -47,6 +50,50 @@ function remoteError(error = {}) {
   if (error.code !== undefined) err.code = error.code;
   err.remote = true;
   return err;
+}
+
+// Binary format of a native addon: 'Mach-O', 'ELF', or null when missing/unknown.
+export function binaryFormat(file) {
+  if (!existsSync(file)) return null;
+  const head = Buffer.alloc(4);
+  const fd = openSync(file, 'r');
+  try {
+    readSync(fd, head, 0, 4, 0);
+  } finally {
+    closeSync(fd);
+  }
+  if (head.equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) return 'ELF';
+  const magic = head.readUInt32BE(0);
+  if ([0xcffaedfe, 0xcefaedfe, 0xfeedfacf, 0xfeedface, 0xcafebabe].includes(magic)) return 'Mach-O';
+  return null;
+}
+
+// Is anything accepting connections on this port on the loopback addresses?
+function listening(port, host) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ port, host });
+    const done = (value) => {
+      socket.destroy();
+      resolve(value);
+    };
+    socket.setTimeout(1000, () => done(false));
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+  });
+}
+
+async function assertPortFree(port, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const busy = (await listening(port, '127.0.0.1')) || (await listening(port, '::1'));
+    if (!busy) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`Port ${port} (ZM_RTMS_PORT) is in use. The subject's webhook server must listen there, ` +
+        'because your tunnel forwards Zoom\'s webhooks to it: stop whatever listens on it (e.g. test.js or a ' +
+        `leftover rtms-e2e container: docker ps) and run again.`);
+    }
+    await delay(1000);
+  }
 }
 
 export class Subject extends EventEmitter {
@@ -82,8 +129,33 @@ export class Subject extends EventEmitter {
 
   static async spawn(cfg, opts) {
     const subject = new Subject(cfg, opts);
+    try {
+      subject.#checkArtifacts();
+      await assertPortFree(subject.port, PORT_FREE_WAIT_MS);
+    } catch (err) {
+      await new Promise((r) => subject.logFile.end(r));
+      throw new Error(`${subject.label} subject not started: ${err.message}`);
+    }
     await subject.#start();
     return subject;
+  }
+
+  // Never run a subject against a binding built for the other platform.
+  // Builds inside the Linux container produce their own artifacts.
+  #checkArtifacts() {
+    if (this.lang !== 'node' || (this.platform === 'linux' && !this.skipBuild)) return;
+    const want = this.platform === 'darwin' ? 'Mach-O' : 'ELF';
+    const found = binaryFormat(join(ROOT, NODE_ADDON));
+    if (found === null) {
+      throw new Error(`${NODE_ADDON} is missing or not a native addon: build it with task build:js` +
+        `${this.platform === 'linux' ? ' inside the container (unset RTMS_E2E_SKIP_BUILD)' : ''}`);
+    }
+    if (found !== want) {
+      throw new Error(`${NODE_ADDON} is a ${found === 'ELF' ? 'Linux' : 'macOS'} build (${found}), but this subject runs on ` +
+        `${this.platform}. ${this.platform === 'darwin'
+          ? 'A Linux run left it there: rebuild with task build:js (or unset RTMS_E2E_SKIP_BUILD so the probe builds it).'
+          : 'Unset RTMS_E2E_SKIP_BUILD so the container builds it.'}`);
+    }
   }
 
   get features() {
@@ -100,9 +172,10 @@ export class Subject extends EventEmitter {
       ...base,
       ZM_RTMS_CLIENT: this.cfg.rtmsApp.clientId,
       ZM_RTMS_SECRET: this.cfg.rtmsApp.clientSecret,
-      ZM_RTMS_WEBHOOK_SECRET: this.cfg.webhook.forwardSecret,
+      // The real Secret Token; unset when not configured (the SDK then accepts unverified and warns).
+      ZM_RTMS_WEBHOOK_SECRET: this.cfg.webhook.zoomSecret,
       ZM_RTMS_PORT: String(this.port),
-      ZM_RTMS_PATH: '/',
+      ZM_RTMS_PATH: this.cfg.webhook.path,
       ZM_RTMS_LOG_LEVEL: this.logLevel,
       PYTHONUNBUFFERED: '1',
     };
@@ -156,7 +229,14 @@ export class Subject extends EventEmitter {
     } finally {
       clearTimeout(timer);
     }
-    this.log(`ready: ${this.info?.version ?? '?'} pid ${this.info?.pid ?? '?'} port ${this.port}`);
+    // The binding reports the platform it was built for (SDK_PLATFORM).
+    const reported = String(this.info?.platform ?? '');
+    if (!reported.startsWith(`${this.platform}-`)) {
+      await this.close().catch(() => {});
+      throw new Error(`${this.label} subject loaded a binding for "${reported || 'unknown'}", not ${this.platform}: ` +
+        `rebuild it (unset RTMS_E2E_SKIP_BUILD)`);
+    }
+    this.log(`ready: ${this.info?.version ?? '?'} pid ${this.info?.pid ?? '?'}; webhook server on :${this.port}${this.cfg.webhook.path}`);
   }
 
   #writeLog(line) {

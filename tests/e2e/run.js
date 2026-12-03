@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Live RTMS probe entry point.
-//   node --env-file-if-exists=.env --env-file-if-exists=.env.development e2e/run.js [--preflight]
-// See e2e/README.md for setup and e2e/PROTOCOL.md for internals.
+//   node --env-file-if-exists=.env --env-file-if-exists=.env.test tests/e2e/run.js [--preflight]
+// See tests/e2e/README.md for setup and tests/e2e/PROTOCOL.md for internals.
 
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -10,7 +10,7 @@ import { redact } from './lib/redact.js';
 import { ROOT } from './lib/subject.js';
 import { runAll, preflight } from './lib/runner.js';
 
-const USAGE = 'usage: node e2e/run.js [--preflight]';
+const USAGE = 'usage: node tests/e2e/run.js [--preflight]';
 
 function parseArgs(argv) {
   const opts = { preflight: false };

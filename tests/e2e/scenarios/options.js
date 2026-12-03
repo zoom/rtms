@@ -7,12 +7,13 @@ import { pass, fail, notExercised, na } from '../lib/expect.js';
 import { redact } from '../lib/redact.js';
 
 const MEDIA = ['audio', 'video', 'transcript'];
-const EVENTS = ['joinConfirm', 'leave', 'sessionUpdate'];
+// Typed event callbacks too: SRT and protobuf run on signalling protocol V2,
+// which identifies events by event_code instead of event_type.
+const EVENTS = ['joinConfirm', 'leave', 'sessionUpdate', 'participantEvent', 'activeSpeaker',
+  'userUpdate', 'eventEx'];
+const RAW_EVENT_SAMPLES = 6;
 const STREAM_MS = 15000;
 const ERROR_WAIT_MS = 20000;
-// Any address works for the SRT + proxy check: the combination must be
-// rejected before a connection is attempted.
-const UNUSED_PROXY_URL = 'http://127.0.0.1:9';
 
 const VARIANTS = {
   srt: { transport: 'srt' },
@@ -43,10 +44,23 @@ async function streamVariant(ctx, id, options) {
   try {
     await ctx.subject.request('reset');
     await ctx.subject.request('prepare', { spec: specFor(options) });
+    const since = Date.now();
     const { streamId } = await ctx.startStream();
     result.streamId = streamId;
     await ctx.sleep(ctx.timeouts(STREAM_MS));
     result.snap = await ctx.subject.snapshot();
+    const cbs = timeline(ctx).filter((e) => e.ev === 'cb' && e.t >= since);
+    const named = (name) => cbs.filter((e) => e.name === name);
+    result.events = {
+      participantJoin: named('participantEvent').filter((e) => e.args?.[0] === 'join').length,
+      // Nobody leaves during a variant: any leave is a misread event.
+      participantLeave: named('participantEvent').filter((e) => e.args?.[0] === 'leave').length,
+      userUpdateLeave: named('userUpdate').filter((e) => e.args?.[0] === 1).length,
+      activeSpeaker: named('activeSpeaker').length,
+      userUpdateJoin: named('userUpdate').filter((e) => e.args?.[0] === 0).length,
+      eventEx: named('eventEx').length,
+      rawSamples: named('eventEx').slice(0, RAW_EVENT_SAMPLES).map((e) => String(e.args?.[0] ?? '').slice(0, 300)),
+    };
   } catch (err) {
     result.error = clean(ctx, err?.message ?? String(err));
   } finally {
@@ -59,6 +73,7 @@ async function streamVariant(ctx, id, options) {
     video: count(result.snap, 'video'),
     transcript: count(result.snap, 'transcript'),
     setOptionLogs: result.snap?.logs?.matches?.set_option ?? 0,
+    events: result.events,
   }));
 }
 
@@ -119,6 +134,26 @@ async function expectRejection(ctx, id, options, pattern) {
   }
 }
 
+// Runs a subject lifecycle check that expects a rejection, and records it in
+// the same shape as expectRejection.
+async function offlineRejection(ctx, id, check) {
+  const st = state(ctx);
+  const result = { pattern: check };
+  st.rejections[id] = result;
+  try {
+    const [reply] = await ctx.subject.request('lifecycle', { checks: [check] });
+    if (reply?.ok) {
+      result.message = clean(ctx, reply.detail);
+      result.where = 'option setters (no stream)';
+    } else {
+      result.driveError = clean(ctx, reply?.detail ?? 'no result');
+    }
+  } catch (err) {
+    result.driveError = clean(ctx, err?.message ?? String(err));
+  }
+  ctx.note(`rejection ${id}`, clean(ctx, result));
+}
+
 async function stopQuietly(ctx, result) {
   try {
     await ctx.stopStream();
@@ -137,6 +172,22 @@ function variantMedia(id, { needsOptions }) {
     const transcript = count(v.snap, 'transcript');
     const detail = `${id}: audio ${audio}, transcript ${transcript}, video ${count(v.snap, 'video')}`;
     return audio > 0 && transcript > 0 ? pass(detail) : fail(detail);
+  };
+}
+
+function variantEvents(id, { needsOptions }) {
+  return (snap, ctx) => {
+    if (needsOptions && !ctx.features?.SET_OPTION) return na(`${id} is not supported by this platform's SDK`);
+    const v = state(ctx).variants[id];
+    if (!v) return notExercised(`${id} variant did not run`);
+    if (v.error) return fail(`${id}: ${v.error}`);
+    const e = v.events ?? {};
+    const detail = `${id}: participantEvent join ${e.participantJoin ?? 0} leave ${e.participantLeave ?? 0}, ` +
+      `userUpdate join ${e.userUpdateJoin ?? 0} leave ${e.userUpdateLeave ?? 0}, ` +
+      `activeSpeaker ${e.activeSpeaker ?? 0}, raw events ${e.eventEx ?? 0}`;
+    const spurious = (e.participantLeave ?? 0) + (e.userUpdateLeave ?? 0);
+    return e.participantJoin > 0 && e.userUpdateJoin > 0 && e.activeSpeaker > 0 && spurious === 0
+      ? pass(detail) : fail(detail);
   };
 }
 
@@ -163,14 +214,10 @@ export default {
     ctx.note('bot ensureJoined', clean(ctx, await ctx.bots.ensureJoined(ctx.cfg.run.bots)));
     if (ctx.features?.SET_OPTION) {
       for (const [id, options] of Object.entries(VARIANTS)) await streamVariant(ctx, id, options);
-      let proxyUrl = UNUSED_PROXY_URL;
-      try {
-        proxyUrl = ctx.proxy?.url?.(ctx.platform) || UNUSED_PROXY_URL;
-      } catch {
-        // The proxy need not be running for this check.
-      }
-      await expectRejection(ctx, 'srt+proxy',
-        { transport: 'srt', proxy: { type: 'http', url: proxyUrl } }, /cannot be combined with a proxy/i);
+      // The combination is rejected before any connection, so it is checked on
+      // clients that never join: a started stream that no client joins makes
+      // the next join in the meeting fail with reason 16.
+      await offlineRejection(ctx, 'srt+proxy', 'srt-proxy-rejected');
     } else {
       await expectRejection(ctx, 'srt', VARIANTS.srt, /SRT transport is not supported/i);
       await expectRejection(ctx, 'protobuf', VARIANTS.protobuf, /protobuf message format is not supported/i);
@@ -183,6 +230,10 @@ export default {
     { id: 'protobuf-media', level: 'required', check: variantMedia('protobuf', { needsOptions: true }) },
     { id: 'srt-protobuf-media', level: 'required', check: variantMedia('srt-protobuf', { needsOptions: true }) },
     { id: 'ale-media', level: 'required', check: variantMedia('ale', { needsOptions: false }) },
+    { id: 'srt-events', level: 'required', check: variantEvents('srt', { needsOptions: true }) },
+    { id: 'protobuf-events', level: 'required', check: variantEvents('protobuf', { needsOptions: true }) },
+    { id: 'srt-protobuf-events', level: 'required', check: variantEvents('srt-protobuf', { needsOptions: true }) },
+    { id: 'ale-events', level: 'required', check: variantEvents('ale', { needsOptions: false }) },
     {
       id: 'variants-video',
       level: 'best-effort',
