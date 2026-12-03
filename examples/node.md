@@ -2,7 +2,7 @@
 
 Complete API reference and examples for the `@zoom/rtms` Node.js package.
 
-**Requirements:** Node.js >= 22.0.0 (Node.js 26 LTS recommended)
+**Requirements:** Node.js 22.20.0+ or 24.5.0+ (Node.js 26 LTS recommended)
 
 For product-specific webhook events and payload fields, see the [product guides](../README.md#supported-products).
 

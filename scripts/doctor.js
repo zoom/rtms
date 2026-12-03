@@ -4,7 +4,7 @@
  * Doctor script - Verifies system meets minimum requirements
  *
  * Checks:
- * - Node.js version (>=22.0.0)
+ * - Node.js version (^22.20.0 || >=24.5.0)
  * - Python version (>=3.11)
  * - CMake version (>=3.25)
  * - Docker version (>=20.0)
@@ -37,7 +37,10 @@ const colors = {
 // Requirements configuration
 const REQUIREMENTS = {
   node: {
-    min: '22.0.0',
+    // The Linux RTMS SDK needs a Node.js that bundles OpenSSL 3.5 or newer:
+    // 22.20.0+ on the 22 line and 24.5.0+ on the 24 line.
+    min: '22.20.0',
+    minByMajor: { 24: '24.5.0' },
     recommended: '26',
     command: 'node --version',
     parser: (output) => output.trim().replace('v', '')
@@ -128,12 +131,14 @@ function checkRequirement(name, config) {
   }
 
   const parsedVersion = config.parser(version);
-  const comparison = compareVersions(parsedVersion, config.min);
+  const lineMin = config.minByMajor?.[parseVersion(parsedVersion).major];
+  const required = lineMin && compareVersions(lineMin, config.min) > 0 ? lineMin : config.min;
+  const comparison = compareVersions(parsedVersion, required);
 
   if (comparison < 0) {
-    console.log(`${colors.red}✗${colors.reset} ${colors.bold}${name}${colors.reset} ${parsedVersion} ${colors.dim}(need ${config.min}+)${colors.reset}`);
+    console.log(`${colors.red}✗${colors.reset} ${colors.bold}${name}${colors.reset} ${parsedVersion} ${colors.dim}(need ${required}+)${colors.reset}`);
     console.log(`${colors.dim}  Upgrade: ${getUpgradeInstructions(name)}${colors.reset}`);
-    return { status: 'outdated', name, version: parsedVersion, required: config.min };
+    return { status: 'outdated', name, version: parsedVersion, required };
   }
 
   // Check if it's the recommended version. Runtimes (node/python) recommend a

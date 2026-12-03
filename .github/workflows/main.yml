@@ -254,9 +254,9 @@ jobs:
     needs: [build-nodejs-linux]
     strategy:
       matrix:
-        # 22.0.0 exercises the N-API v9 prebuild (22.0-22.13 report napi 9); the rest load napi 10.
+        # 22.20.0 is the minimum: the Linux RTMS SDK needs a Node.js that bundles OpenSSL 3.5+.
         # 22 + 24 are Maintenance LTS, 26 is Active LTS (since 2026-10-28).
-        node-version: ['22.0.0', '22.x', '24.x', '26.x']
+        node-version: ['22.20.0', '22.x', '24.x', '26.x']
       fail-fast: false  # Continue testing other versions if one fails
 
     steps:

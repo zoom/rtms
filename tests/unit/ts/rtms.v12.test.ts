@@ -205,6 +205,21 @@ describe('v1.2 features — real built module', () => {
       expect(r).toMatch(/rtms_stream_id must be a non-empty string/);
     });
 
+    test('on Linux, join() refuses a Node.js whose OpenSSL is older than 3.5 instead of crashing', () => {
+      const r = evalModule(`
+        Object.defineProperty(process.versions, 'openssl', { value: '3.0.13+quic' });
+        const c = new rtms.Client();
+        try { c.join({ meeting_uuid: 'u', server_urls: 'wss://x.zoom.us', signature: 'sig' }); out('no error'); }
+        catch (e) { out(e.message); }
+      `);
+      if (process.platform === 'linux') {
+        expect(r).toMatch(/requires Node\.js 22\.20\.0\+ or 24\.5\.0\+ \(OpenSSL 3\.5 or newer\); Node\.js v[\d.]+ uses OpenSSL 3\.0\.13\+quic/);
+      } else {
+        // The guard is Linux-only; the call reaches identifier validation.
+        expect(r).toMatch(/rtms_stream_id must be a non-empty string/);
+      }
+    });
+
     test('positional join() declared in rtms.d.ts maps to the options form', () => {
       const r = evalModule(`
         const c = new rtms.Client();

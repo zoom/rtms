@@ -102,7 +102,7 @@
   ],
   "license": "MIT",
   "engines": {
-    "node": ">=22.0.0"
+    "node": "^22.20.0 || >=24.5.0"
   },
   "allowScripts": {
     "fsevents@2.3.3": true,

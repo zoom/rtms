@@ -5,7 +5,7 @@ Get started with processing real-time media streams from Zoom Meetings.
 ## Prerequisites
 
 ### Node.js
-- Node.js >= 22.0.0 (Node.js 26 LTS recommended)
+- Node.js 22.20.0+ or 24.5.0+ (Node.js 26 LTS recommended)
 - Zoom OAuth App with RTMS permissions
 - npm or yarn
 

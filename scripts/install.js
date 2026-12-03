@@ -140,7 +140,7 @@ function main() {
     warning('No prebuilt binary available for your platform.');
     console.log();
     console.log('To build from source, you will need:');
-    console.log(`  ${colors.dim}1. Node.js >= 22.14 (source builds target N-API 10; prebuilt binaries support >= 22.0)${colors.reset}`);
+    console.log(`  ${colors.dim}1. Node.js 22.20.0+ or 24.5.0+${colors.reset}`);
     console.log(`  ${colors.dim}2. CMake >= 3.25${colors.reset}`);
     console.log(`  ${colors.dim}3. C++ build tools${colors.reset}`);
     console.log(`  ${colors.dim}4. Zoom RTMS SDK files${colors.reset}`);

@@ -62,9 +62,9 @@ The RTMS SDK allows developers to:
 
 ### Node.js
 
-**⚠️ Requirements: Node.js >= 22.0.0 (Node.js 26 LTS recommended; 22, 24, and 26 are supported)**
+**⚠️ Requirements: Node.js 22.20.0+ or 24.5.0+ (Node.js 26 LTS recommended; 22, 24, and 26 are supported)**
 
-The RTMS SDK uses N-API versions 9 and 10, which require Node.js 22.0.0 or higher.
+On Linux, the RTMS SDK needs a Node.js that bundles OpenSSL 3.5 or newer, which Node.js 22 provides from 22.20.0 and Node.js 24 from 24.5.0. With an older Node.js, or one linked to an older system OpenSSL, `join()` throws an error that names the required versions.
 
 ```bash
 # Check your Node.js version
@@ -263,13 +263,13 @@ If you encounter issues some of these steps may help.
 - Error message: `Segmentation fault (core dumped)`
 - Stack trace shows `napi_module_register_by_symbol`
 
-**Root Cause:** Using Node.js version < 22.0.0
+**Root Cause:** Using an unsupported Node.js version (older than 22.20.0, or 24.0–24.4)
 
 **Solution:** See [Using NVM](#using-nvm)
 
 
 **Prevention:**
-- Always use Node.js 22.0.0 or higher
+- Use Node.js 22.20.0+, 24.5.0+ or 26
 - Use recommended version with `.nvmrc`: `nvm use` (Node.js 26 LTS)
 - Check version before installing: `node --version`
 
@@ -354,7 +354,7 @@ Docker Compose creates **distributable packages** for linux-x64 (prebuilds for N
 ### Building Locally
 
 #### Prerequisites
-- Node.js (>= 22.0.0, LTS recommended)
+- Node.js 22.20.0+ or 24.5.0+ (26 LTS recommended)
 - Python 3.11+ with pip (for Python build)
 - CMake 3.25+
 - C/C++ build tools

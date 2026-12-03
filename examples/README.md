@@ -43,7 +43,7 @@ On macOS, SRT, protobuf, chat, and `channelId` aren't available. Check `rtms.Sdk
 npm install @zoom/rtms
 ```
 
-Requirements: Node.js >= 22.0.0 (Node.js 26 LTS recommended)
+Requirements: Node.js 22.20.0+ or 24.5.0+ (Node.js 26 LTS recommended)
 
 ### Python
 ```bash

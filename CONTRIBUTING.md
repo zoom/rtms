@@ -28,7 +28,7 @@ This project adheres to the Zoom Open Source Code of Conduct. By participating, 
 
 | Tool | Minimum Version | Recommended Version | Notes |
 |------|----------------|-------------------|--------|
-| **Node.js** | 22.0.0 | 26.x LTS | N-API v9 (prebuilt) / v10 (source builds need 22.14+) |
+| **Node.js** | 22.20.0 (24.x: 24.5.0) | 26.x LTS | The Linux RTMS SDK needs a Node.js that bundles OpenSSL 3.5+ |
 | **Python** | 3.11 | 3.15 | Type hints, performance |
 | **CMake** | 3.25 | 3.28+ | Modern CMake features |
 | **Task** | 3.0 | 3.x latest | Build orchestration |
@@ -64,7 +64,7 @@ task doctor
 ```
 
 This command checks:
-- ✓ Node.js version >= 22.0.0
+- ✓ Node.js version 22.20.0+ or 24.5.0+
 - ✓ Python version >= 3.11
 - ✓ CMake version >= 3.25
 - ✓ Docker version >= 20.0 (if installed)

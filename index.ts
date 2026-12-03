@@ -497,11 +497,30 @@ function eventTypeOf(data: any): number | undefined {
   return undefined;
 }
 
+// On Linux, the RTMS SDK's OpenSSL calls bind to the OpenSSL that Node.js
+// provides. With OpenSSL older than 3.5 (Node.js before 22.20.0 / 24.5.0, or a
+// Node.js linked to an older system OpenSSL) the SDK crashes the process while
+// initializing, so refuse with an error instead.
+const MIN_LINUX_OPENSSL = { major: 3, minor: 5 };
+
+function checkLinuxOpenSSL(): void {
+  if (process.platform !== 'linux') return;
+  const version = process.versions.openssl ?? '';
+  const match = /^(\d+)\.(\d+)/.exec(version);
+  if (!match) return;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (major > MIN_LINUX_OPENSSL.major || (major === MIN_LINUX_OPENSSL.major && minor >= MIN_LINUX_OPENSSL.minor)) return;
+  throw new Error(`The RTMS SDK on Linux requires Node.js 22.20.0+ or 24.5.0+ (OpenSSL ` +
+    `${MIN_LINUX_OPENSSL.major}.${MIN_LINUX_OPENSSL.minor} or newer); Node.js ${process.version} uses OpenSSL ${version}`);
+}
+
 function ensureInitialized(caPath?: string, isVerifyCert?: number, agent?: string): boolean {
   if (isInitialized) {
     Logger.debug('rtms', 'SDK already initialized');
     return true;
   }
+  checkLinuxOpenSSL();
   
   const certPath = findCACertificate(caPath);
   
