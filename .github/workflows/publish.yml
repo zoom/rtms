@@ -255,21 +255,31 @@ jobs:
       needs.detect-release.outputs.language == 'node' &&
       needs.detect-release.outputs.use_existing_artifacts != 'true'
     runs-on: ${{ matrix.os }}
+    # Linux builds on Debian 12 so the prebuild needs no newer glibc/libstdc++
+    # than the RTMS SDK itself (glibc 2.34); see main.yml build-nodejs-linux.
+    container: ${{ matrix.container }}
     strategy:
       matrix:
         include:
           - os: ubuntu-latest
             platform: linux
+            container: node:26-bookworm
           - os: macos-latest
             platform: darwin
+            container: ''
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
       - name: Setup Node.js
+        if: runner.os == 'macOS'
         uses: actions/setup-node@v7
         with:
           node-version: '26.x'
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: apt-get update -qq && apt-get install -y -qq cmake
 
       - name: Install Task (Linux)
         if: runner.os == 'Linux'
@@ -289,6 +299,10 @@ jobs:
 
       - name: Create prebuilds
         run: node scripts/prebuild.js --platform=${{ matrix.platform }}
+
+      - name: Check glibc/libstdc++ requirements (Linux)
+        if: runner.os == 'Linux'
+        run: node scripts/check-linux-abi.js prebuilds/@zoom/*-linux-x64.tar.gz
 
       - name: Upload prebuild artifacts
         uses: actions/upload-artifact@v7

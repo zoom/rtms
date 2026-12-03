@@ -42,12 +42,11 @@ task <action>:<lang>:<platform>
   - Build orchestration tool
   - Install: `brew install go-task` (macOS) or see https://taskfile.dev/installation/
   - Check version: `task --version`
-- **Node.js** >= 22.0.0 (Node.js 26 LTS recommended)
-  - Minimum: 22.0.0 (Maintenance LTS "Jod", EOL April 2027)
+- **Node.js** 22.20.0+ or 24.5.0+ (Node.js 26 LTS recommended)
+  - Minimum: 22.20.0 (Maintenance LTS "Jod", EOL April 2027). On the 24 line, 24.5.0. On Linux the RTMS SDK needs a Node.js that bundles OpenSSL 3.5+; older ones crash in the SDK's initialization, so `join()` refuses them
   - Recommended: 26.x (Active LTS "Lithium", since 2026-10-28)
   - Also supported: 24.x (Maintenance LTS "Krypton", EOL April 2028)
   - Note: Node.js 20.x is EOL (April 2026) and no longer supported
-  - Building from source needs 22.14+ (source builds target N-API 10)
   - Check version: `node --version`
 - **Python** 3.11+ with pip
   - Minimum: 3.11 (EOL Oct 2027)
@@ -216,7 +215,7 @@ BUILD PHASE (parallel)
 TEST PHASE (parallel, uses artifacts)
 ├── test-python-linux (3.11, 3.12, 3.13, 3.14, 3.15)
 ├── test-python-macos (3.11, 3.15)
-├── test-nodejs-linux (22.0.0, 22.x, 24.x, 26.x)
+├── test-nodejs-linux (22.20.0, 22.x, 24.x, 26.x)
 └── test-nodejs-macos (22.x, 26.x)
                                      ↓
 VERSION CHECK (on main branch only)
@@ -243,7 +242,7 @@ PUBLISH PHASE (if version changed)
 |-----|----------|--------|
 | `build-python-wheels-linux` | ubuntu-latest | `wheels-linux` (5 wheels for Python 3.11-3.15) |
 | `build-python-wheels-macos` | macos-latest | `wheels-darwin` (5 wheels for Python 3.11-3.15) |
-| `build-nodejs-linux` | ubuntu-latest | `prebuilds-linux` (prebuilds for N-API 9+10) |
+| `build-nodejs-linux` | ubuntu-latest, `node:26-bookworm` container | `prebuilds-linux` (prebuilds for N-API 9+10; checked to need at most glibc 2.34 / GLIBCXX 3.4.29) |
 | `build-nodejs-macos` | macos-latest | `prebuilds-darwin` (prebuilds for N-API 9+10) |
 
 #### Test Jobs (run after build, download artifacts)
@@ -252,7 +251,7 @@ PUBLISH PHASE (if version changed)
 |-----|--------|-------------|
 | `test-python-linux` | Python 3.11, 3.12, 3.13, 3.14, 3.15 | Tests pre-built Linux wheels |
 | `test-python-macos` | Python 3.11, 3.15 | Tests pre-built macOS wheels |
-| `test-nodejs-linux` | Node 22.0.0, 22.x, 24.x, 26.x | Tests pre-built Linux prebuilds (22.0.0 loads the N-API v9 prebuild) |
+| `test-nodejs-linux` | Node 22.20.0, 22.x, 24.x, 26.x | Tests pre-built Linux prebuilds (22.20.0 is the minimum) |
 | `test-nodejs-macos` | Node 22.x, 26.x | Tests pre-built macOS prebuilds |
 
 #### Version Check Job (main branch only)
@@ -976,7 +975,7 @@ task publish:js:linux     # Uploads N-API 9 + 10 for linux-x64
 - Creates a GitHub release (if not exists) tagged with package version
 - Uploads all 4 `.tar.gz` prebuild files to the release
 - When users run `npm install @zoom/rtms`, the install script downloads the appropriate prebuild for their platform and Node.js version
-- Node.js 22.0–22.13 load the N-API v9 prebuild; Node.js 22.14+, 24.x and 26.x load N-API v10
+- Supported Node.js versions (22.20.0+, 24.5.0+, 26) load the N-API v10 prebuild; the v9 prebuild is still published
 
 ### Step 4: Publish to npm
 
@@ -1333,11 +1332,12 @@ Program terminated with signal SIGSEGV, Segmentation fault.
 #0 napi_module_register_by_symbol(...)
 ```
 
-**Root Cause:** User is running an unsupported Node.js version (< 22.0.0)
+**Root Cause:** User is running an unsupported Node.js version (older than 22.20.0, or 24.0–24.4)
 
 **Why this happens:**
 - Package uses N-API versions 9 and 10
-- N-API v9 requires Node.js >= 20.3.0; this project requires >= 22.0.0 (Node.js 20.x is EOL)
+- This project requires 22.20.0+ or 24.5.0+ (Node.js 20.x is EOL)
+- On Linux, a Node.js that bundles OpenSSL older than 3.5 crashes in the RTMS SDK's initialization; 1.2 checks this in `join()` and throws instead
 - Older versions lack required N-API symbols
 - Results in segfault during module registration
 
@@ -1363,7 +1363,7 @@ npm install
 1. **Verify `engines` field in package.json:**
    ```json
    "engines": {
-     "node": ">=22.0.0"
+     "node": "^22.20.0 || >=24.5.0"
    }
    ```
 
@@ -1376,14 +1376,14 @@ npm install
 
 3. **Build prebuilds with supported Node.js version:**
    ```bash
-   # Build with the current Active LTS (26.x); 22.14+ is the source-build minimum
+   # Build with the current Active LTS (26.x)
    node --version  # Should show v26.x
    task prebuild:js
    ```
 
 4. **Test on minimum version before publishing:**
    ```bash
-   nvm use 22.0.0   # oldest supported; loads the N-API v9 prebuild
+   nvm use 22.20.0  # oldest supported
    npm install
    node -e "require('@zoom/rtms')"  # Should load without crashing
    ```

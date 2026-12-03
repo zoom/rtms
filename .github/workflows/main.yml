@@ -123,6 +123,10 @@ jobs:
   build-nodejs-linux:
     name: Build Node.js Prebuilds (Linux)
     runs-on: ubuntu-latest
+    # Build on Debian 12 so the prebuild needs no newer glibc/libstdc++ than the
+    # RTMS SDK itself (glibc 2.34). ubuntu-latest's toolchain would require
+    # glibc 2.38 and a libstdc++ that Ubuntu 22.04, Debian 12 and RHEL 9 lack.
+    container: node:26-bookworm
     if: |
       github.event_name == 'push' ||
       github.event_name == 'pull_request' ||
@@ -132,10 +136,8 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v7
 
-    - name: Setup Node.js 26.x
-      uses: actions/setup-node@v7
-      with:
-        node-version: '26.x'
+    - name: Install build tools
+      run: apt-get update -qq && apt-get install -y -qq cmake
 
     - name: Install Task
       run: sh -c "$(curl --location https://taskfile.dev/install.sh)" -- -d -b ~/.local/bin && echo "$HOME/.local/bin" >> $GITHUB_PATH
@@ -147,6 +149,9 @@ jobs:
 
     - name: Build prebuilds
       run: node scripts/prebuild.js --platform=linux
+
+    - name: Check glibc/libstdc++ requirements
+      run: node scripts/check-linux-abi.js prebuilds/@zoom/*-linux-x64.tar.gz
 
     - name: Upload prebuild artifacts
       uses: actions/upload-artifact@v7

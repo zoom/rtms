@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Platform Notes
 
 - **linux-x64** builds against RTMS SDK **2026-11**. SRT transport, protobuf, meeting chat, ZCC `channelId`, AI-interpreter user ids, and voice-clone consent all need this SDK.
+- **Node.js on Linux** requires 22.20.0+ or 24.5.0+ (OpenSSL 3.5 or newer). The Linux prebuilds need glibc 2.34+ (Ubuntu 22.04+, Debian 12+, RHEL 9+).
 - **darwin-arm64** ships with RTMS SDK **macos-1.0.4**. SRT and protobuf throw `"<feature> is not supported by the RTMS SDK on this platform (darwin-arm64)"`, the chat callback never fires, and `channelId` is always `""`. Application-layer encryption works on both platforms.
 - Check support at runtime with `rtms.SdkFeatures` (Node.js) or `rtms.SDK_FEATURES` (Python). Both hold `{ SET_OPTION, SRT, PROTOBUF, CHAT, CHANNEL_ID }` as `0`/`1` flags. `rtms.SDK_PLATFORM` is `"linux-x64"` or `"darwin-arm64"`.
 
@@ -84,7 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Python leave handling**: `on_leave` is chained with an internal hook, and `EventLoop` stops polling a client once the SDK reports leave
 - **Python `set_audio_params` / `set_video_params` / `set_deskshare_params` validate enum fields**: In 1.1 these checks were not applied, so invalid values went straight to the SDK. They now check `contentType`, `codec`, `sampleRate`, `channel`, `resolution` and `dataOpt` exactly as Node.js does, with the same messages, and raise `ValueError` for values that aren't `rtms.*` constants. This includes audio `dataOpt` values on video (and vice versa), video `contentType=RAW_AUDIO`, and deskshare `resolution=0`. Code that passes valid constants is unaffected. `DeskshareParams.data_opt` is accepted but ignored, because deskshare has no data option
 - **Build**: SDK headers are per platform (`lib/<platform>/include`), and CMake refuses mismatched headers and library
-- **Supported versions**: Node.js 22, 24, and 26 (26 is the recommended Active LTS; 22.0–22.13 load the N-API v9 prebuild). Python 3.11–3.15, with wheels `cp311`–`cp315` ([#132](https://github.com/zoom/rtms/issues/132))
+- **Supported versions**: Node.js 22.20.0+, 24.5.0+ and 26 (26 is the recommended Active LTS). On Linux, the RTMS SDK needs a Node.js that bundles OpenSSL 3.5 or newer; with an older one (Node.js 22.0–22.19, 24.0–24.4, or a Node.js linked to an older system OpenSSL) `join()` throws an error naming the required versions instead of crashing the process. Python 3.11–3.15, with wheels `cp311`–`cp315` ([#132](https://github.com/zoom/rtms/issues/132))
 
 ### Deprecated
 
@@ -96,6 +97,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Linux Node.js prebuilds failed to load on Ubuntu 22.04, Debian 12 and RHEL 9**: They were built with a toolchain that required a newer libstdc++ (and, for 1.2 builds, glibc 2.38). They are now built on Debian 12 and checked to need no more than the RTMS SDK itself: glibc 2.34 and GLIBCXX 3.4.29
 - **Python segfault when clients joined on different threads**: The C SDK must be called from the thread that initialized it; a join on any other thread crashed the process, and `rtms.uninitialize()` on any other thread never returned. Affected in 1.1: a second zero-config meeting in the same process, `EventLoopPool.run()` with more than one thread, and mixing event loops. Now:
   - zero-config clients share one background thread instead of starting one per join (which also stops those threads from leaking)
   - `EventLoopPool.run()` drives all of its loops on the calling thread, as `run_async()` already did; clients are still spread across loops, and `executor=` runs callbacks in parallel
