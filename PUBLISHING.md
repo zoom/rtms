@@ -79,9 +79,9 @@ and installs it per platform:
 - `lib/include/` - legacy shared header location (fallback only)
 
 Headers are per-platform because Linux and macOS can ship **different SDK
-releases whose headers are not ABI-compatible** (v1.2: Linux uses the
-2026-11-05 drop published as `linux-1.0.6`, macOS stays on `macos-1.0.4`). CMake refuses to build if the
-headers and library come from different releases. These files are .gitignored.
+releases whose headers are not ABI-compatible** (Linux uses `linux-1.0.6`,
+macOS uses `macos-1.0.4`). CMake refuses to build if the headers and library
+come from different releases. These files are .gitignored.
 
 #### SDK pinning
 
@@ -97,16 +97,16 @@ The pinned releases live in `package.json`:
 - The downloaded archive is verified against GitHub's published asset digest
   and against `sha256` when present.
 - `RTMS_SDK_RELEASE=<tag>` overrides the pin for one run;
-  `RTMS_SDK_RELEASE=latest` restores the old "newest release" behaviour.
+  `RTMS_SDK_RELEASE=latest` uses the newest non-prerelease for the platform.
 - A manually installed SDK (files present, no `SDK_RELEASE` stamp) is never
   overwritten; use `node scripts/check-deps.js --force` to replace it.
 
-#### Adopting a new SDK drop
+#### Adopting a new SDK release
 
-1. Publish the drop to `zoom/rtms-sdk-cpp` as a `linux-*` / `macos-*` release
-   with the usual archive layout (`h/` headers + library). Publishing it as a
-   **prerelease** is fine: pinned tags are fetched directly, and unpinned
-   (`latest`) builds ignore prereleases, so nothing flips unexpectedly.
+1. Publish the SDK to `zoom/rtms-sdk-cpp` as a `linux-*` / `macos-*` release
+   with the usual archive layout (`h/` headers + library). A release may be
+   marked **prerelease**: pinned tags are fetched directly, and unpinned
+   (`latest`) builds ignore prereleases.
 2. Update the pin (`release` + `sha256` from
    `gh api repos/zoom/rtms-sdk-cpp/releases/tags/<tag> --jq '.assets[0].digest'`).
 3. `node scripts/check-deps.js --force`, then build and run `task test:cpp`
@@ -196,11 +196,9 @@ There are two main workflows:
 > checks, `npm publish --dry-run`, `twine check`). It cannot publish: npm and
 > PyPI Trusted Publishing are registered for `publish.yml` running as a
 > top-level workflow, and a `workflow_call` from `main.yml` presents the
-> caller's identity. (Before v1.2 the workflow_call path never even ran its
-> jobs: inside a reusable workflow `github.event_name` is the caller's event,
-> so detection fell through to "Unknown trigger".)
+> caller's identity.
 >
-> `task publish:js` (used by the publish job) now **fails** if any platform's
+> `task publish:js` (used by the publish job) **fails** if any platform's
 > prebuild is missing from the `v<version>` GitHub release after upload, so
 > npm can't be published without a binary for macOS or Linux.
 

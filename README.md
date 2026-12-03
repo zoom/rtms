@@ -31,7 +31,7 @@ See [examples/](examples/) for complete guides and code samples.
 
 | Platform | Zoom RTMS SDK | Notes |
 |----------|---------------|-------|
-| linux-x64 | linux-1.0.6 (2026-11-05) | All 1.2 features |
+| linux-x64 | linux-1.0.6 (2026-11-05) | All features |
 | darwin-arm64 | macos-1.0.4 | No SRT, protobuf, meeting chat, or ZCC `channelId` |
 
 On macOS, `setTransportProtocol(SRT)` and `setMessageFormat(PROTOBUF)` throw `"... is not supported by the RTMS SDK on this platform (darwin-arm64)"`. The chat callback never fires, and `metadata.channelId` is `""`. Application-layer encryption works on both platforms. Check support at runtime:
@@ -46,17 +46,6 @@ if rtms.SDK_FEATURES['SRT']:
 ```
 
 `SdkFeatures` / `SDK_FEATURES` holds `SET_OPTION`, `SRT`, `PROTOBUF`, `CHAT`, and `CHANNEL_ID` as `0`/`1`. `rtms.SDK_PLATFORM` is `"linux-x64"` or `"darwin-arm64"`.
-
-## What's New in 1.2
-
-All 1.2 features are opt-in, so existing 1.1 code keeps working. See the [CHANGELOG](CHANGELOG.md#120---unreleased) for the full list.
-
-- **Connection options** (Linux, RTMS SDK 2026-11): SRT transport (`setTransportProtocol` / `set_transport_protocol`), protobuf messages (`setMessageFormat` / `set_message_format`, experimental), and application-layer encryption (`setApplicationLayerEncryption` / `set_application_layer_encryption`, both platforms). Call them before `join()`.
-- **Meeting chat** (Linux, RTMS SDK 2026-11): `onChatData` / `on_chat_data` and `enableChat` / `enable_chat`.
-- **ZCC speaker attribution** (Linux, RTMS SDK 2026-11): `metadata.channelId`, plus the new `ZccVoiceEventType` and `EventCode` constants. See [Zoom Contact Center](examples/zcc.md).
-- **Webhook signature verification**: Set `ZM_RTMS_WEBHOOK_SECRET` and the built-in handlers verify `x-zm-signature`, reject forged requests with 401, and answer Zoom's URL validation challenge. Helpers: `verifyWebhookSignature` / `verify_webhook_signature`, and the Python framework adapter `rtms.webhook_handler`.
-- **Logging**: Native C++ core logs now appear at your `ZM_RTMS_LOG_LEVEL`. You can also add a custom sink (`configureLogger({ sink })`), use Python's stdlib `logging` backend (`ZM_RTMS_LOG_BACKEND=logging`), or set `ZM_RTMS_SDK_LOG_FILES=true` for the SDK's `./logs` files.
-- **Default changes**: The Node.js poll interval is now 10 ms (was ~1 ms). Built-in webhook servers answer GET/HEAD health checks with `200`.
 
 ## Overview
 
@@ -104,7 +93,7 @@ npm install @zoom/rtms
 
 **⚠️ Requirements: Python >= 3.11 (Python 3.11, 3.12, 3.13, 3.14, or 3.15)**
 
-The RTMS SDK requires Python 3.11 or higher. Python 3.10 reached end-of-life in October 2026; `pip` on 3.10 will keep resolving to `rtms` 1.1.x.
+The RTMS SDK requires Python 3.11 or higher.
 
 ```bash
 # Check your Python version
@@ -169,10 +158,6 @@ import rtms from "@zoom/rtms";
 // CommonJS
 // const rtms = require('@zoom/rtms').default;
 
-if (!process.env.ZM_RTMS_WEBHOOK_SECRET) {
-    throw new Error("Set ZM_RTMS_WEBHOOK_SECRET to your app's Secret Token");
-}
-
 const clients = new Map();
 
 // With ZM_RTMS_WEBHOOK_SECRET set, this callback only runs for requests
@@ -227,15 +212,10 @@ pip install rtms
 
 
 ```python
-import os
-
 import rtms
 from dotenv import load_dotenv
 
 load_dotenv()
-
-if not os.getenv('ZM_RTMS_WEBHOOK_SECRET'):
-    raise SystemExit("Set ZM_RTMS_WEBHOOK_SECRET to your app's Secret Token")
 
 clients = {}
 
@@ -331,7 +311,7 @@ This callback notifies your application whenever the active speaker changes in t
 With `ZM_RTMS_WEBHOOK_SECRET` set, each failed verification logs a one-line WARN with the reason: `missing-headers`, `stale-timestamp` (more than 300 s of clock skew), or `mismatch`. A mismatch usually means the wrong secret, so use the app's **Secret Token**, not the OAuth client secret. It can also mean a body that was re-serialized before verification. Set `ZM_RTMS_DEBUG_SIGNATURES=true` temporarily to log the first 12 hex characters of the received and computed signatures (never the full HMAC), skew, and body excerpts. The secret is never logged, but payloads can contain PII, so turn it off afterwards.
 
 ### 9. `failed to open file ... errno = 2` on Linux
-The Zoom SDK writes rotating log files to `./logs`, relative to the working directory, and prints this error when the directory doesn't exist. Set `ZM_RTMS_SDK_LOG_FILES=true` to have the RTMS wrapper create `./logs` at initialize. The files can total several hundred MB, so in containers mount a volume or an `emptyDir` there.
+The RTMS C++ SDK writes rotating log files to `./logs`, relative to the working directory, and prints this error when the directory doesn't exist. Set `ZM_RTMS_SDK_LOG_FILES=true` to create `./logs` at initialize. The files can total several hundred MB, so in containers mount a volume or an `emptyDir` there.
 
 ## Building from Source
 

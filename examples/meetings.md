@@ -125,7 +125,7 @@ if __name__ == '__main__':
     rtms.run()  # blocks and polls every client; Ctrl-C to stop
 ```
 
-`rtms.run()` drives every client on one thread. For higher concurrency, see `EventLoopPool`, executors, and `run_async()` in the [Python API Reference](python.md).
+`rtms.run()` drives every client on one thread. For heavier workloads, use executors (`executor=`) and `run_async()`; see the [Python API Reference](python.md).
 
 ## Advanced Webhook Handling
 
@@ -292,7 +292,7 @@ async def zoom_webhook(request: Request):
     return JSONResponse(result.body, status_code=result.status)
 ```
 
-Without `rtms.run()`, each joined client is polled on its own background thread. Use `rtms.webhook_handler_async()` for coroutine callbacks, and see the [Python API Reference](python.md) for `run_async()` and `EventLoopPool`.
+Without `rtms.run()`, joined clients are polled on one shared background thread, so a slow sync callback delays the other meetings; pass `executor=` to `Client` for heavy work. Use `rtms.webhook_handler_async()` for coroutine callbacks, and see the [Python API Reference](python.md) for `run_async()` and `EventLoopPool`.
 
 ## Audio Configuration
 
@@ -506,7 +506,7 @@ loop.run(stop_on_empty=True)
 
 ### Meeting Chat
 
-> **Linux (RTMS SDK 2026-11).** On macOS, the chat callback never fires: Node.js `onChatData` returns `false` and logs a warning, and Python logs a warning. Check `rtms.SdkFeatures.CHAT` (Node.js) or `rtms.SDK_FEATURES['CHAT']` (Python).
+> **Linux only.** On macOS, the chat callback never fires: Node.js `onChatData` returns `false` and logs a warning, and Python logs a warning. Check `rtms.SdkFeatures.CHAT` (Node.js) or `rtms.SDK_FEATURES['CHAT']` (Python).
 
 ```javascript
 client.onChatData((data, size, timestamp, metadata) => {
@@ -520,11 +520,11 @@ def on_chat(data, size, timestamp, metadata):
     print(f'[{timestamp}] chat: {data.decode("utf-8", errors="replace")}')
 ```
 
-Chat metadata is currently empty or unreliable on the SDK side, so don't rely on `metadata.userName` or `metadata.userId` for chat yet. For `enableChat()` / `enable_chat()` and chat group events, see Meeting Chat in the [Node.js](node.md#meeting-chat) and [Python](python.md#meeting-chat) guides.
+For `enableChat()` / `enable_chat()` and chat group events, see Meeting Chat in the [Node.js](node.md#meeting-chat) and [Python](python.md#meeting-chat) guides.
 
 ### Connection Options
 
-SRT transport and protobuf messages (Linux, RTMS SDK 2026-11), and application-layer encryption (both platforms), are set on the client before `join()`. See Connection Options in the [Node.js](node.md#connection-options-srt-protobuf-encryption) and [Python](python.md#connection-options-srt-protobuf-encryption) guides.
+SRT transport and protobuf messages (Linux), and application-layer encryption (both platforms), are set on the client before `join()`. See Connection Options in the [Node.js](node.md#connection-options-srt-protobuf-encryption) and [Python](python.md#connection-options-srt-protobuf-encryption) guides.
 
 ## Session and Participant Events
 
@@ -654,7 +654,7 @@ ZM_RTMS_LOG_FORMAT=progressive
 ZM_RTMS_LOG_ENABLED=true
 ```
 
-On Linux, the Zoom SDK also writes rotating log files to `./logs`. Set `ZM_RTMS_SDK_LOG_FILES=true` to have the wrapper create that directory at initialize; the files can total several hundred MB. See Logging in the [Node.js](node.md#logging) and [Python](python.md#logging) guides.
+On Linux, the SDK also writes rotating log files to `./logs`. Set `ZM_RTMS_SDK_LOG_FILES=true` to create that directory at initialization; the files can total several hundred MB. See Logging in the [Node.js](node.md#logging) and [Python](python.md#logging) guides.
 
 ## Next Steps
 

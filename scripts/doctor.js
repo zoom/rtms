@@ -237,9 +237,8 @@ function checkSDK() {
     return { status: 'incomplete', name: 'SDK Headers' };
   }
 
-  // Report which SDK API generation the headers expose (set_option arrived with
-  // the 2026-11 SDK: SRT, protobuf, chat, ZCC channel_id).
-  let apiNote = 'legacy API';
+  // Report which SDK API the headers expose (set_option: SRT, protobuf, chat, ZCC channel_id).
+  let apiNote = 'no options API';
   try {
     const sdkHeader = fs.readFileSync(join(includeDir, 'rtms_sdk.h'), 'utf8');
     if (/\bset_option\s*\(/.test(sdkHeader)) apiNote = 'options API: SRT/protobuf/chat';

@@ -16,7 +16,7 @@ npm install @zoom/rtms
 
 `onWebhookEvent` sets up an HTTP server that receives Zoom webhook deliveries and passes the parsed payload to your callback. The SDK starts polling for RTMS events automatically after `join()` succeeds.
 
-Set `ZM_RTMS_WEBHOOK_SECRET` to your app's **Secret Token** first. The built-in server then verifies the signature on every request before calling your callback (see [Webhook Validation](#webhook-validation)). Every webhook example in this guide assumes it is set.
+Set `ZM_RTMS_WEBHOOK_SECRET` to your app's **Secret Token** first. The built-in server then verifies the signature on every request before calling your callback (see [Webhook Validation](#webhook-validation)).
 
 ```bash
 export ZM_RTMS_CLIENT="your_client_id"             # OAuth Client ID
@@ -55,7 +55,7 @@ For the specific event names for your product, see the [product guides](../READM
 
 ## Webhook Validation
 
-> **⚠️ Required for production.** Zoom signs every webhook delivery. Without verification, anyone who can reach your endpoint can send forged `rtms_started` events, including events that point the SDK at a server they control.
+> **⚠️ Required for production.** Zoom signs every webhook delivery. Verify the signature to reject forged requests.
 
 Use the app's **Secret Token** (Marketplace → your app → Features → Access → Secret Token). This is **not** the OAuth Client Secret (`ZM_RTMS_SECRET`).
 
@@ -89,7 +89,7 @@ rtms.onWebhookEvent(({ event, payload }) => {
 | `toleranceSeconds` | `300` | Replay window for `x-zm-request-timestamp` (`0` disables the check) |
 | `maxBodySize` | `1048576` (1 MiB) | Larger bodies get `413` |
 
-Without a secret, behaviour is unchanged from v1.1: requests are not verified and the SDK logs a single `Webhook signature verification is DISABLED…` warning.
+Without a secret, requests are not verified and the SDK logs a single `Webhook signature verification is DISABLED…` warning.
 
 The raw callback form `(payload, req, res)` works the same way. The signature has already been checked when your callback runs, and you write the response:
 
@@ -154,7 +154,7 @@ app.listen(8080);
   app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
   ```
 
-> **Never answer `endpoint.url_validation` for a request you have not verified.** Hashing an attacker-supplied `plainToken` with your secret gives them a signing oracle. A token such as `v0:<timestamp>:<forged body>` returns a valid `x-zm-signature` for a forged event.
+> **Never answer `endpoint.url_validation` for a request you have not verified.**
 
 ### Diagnosing signature failures
 
@@ -164,7 +164,7 @@ The built-in handlers (`onWebhookEvent`, `createWebhookHandler`) log one warning
 ZM_RTMS_DEBUG_SIGNATURES=true
 ```
 
-The warning then includes the first 12 hex characters of the received and computed signatures (`received`, `computedPrefix`, plus `prefixesMatch`; a full computed HMAC would be a valid signature for the logged body), the timestamp, the current time and skew, the body length, the first and last 100 body characters, and the secret's length plus the first 8 hex characters of its SHA-256 fingerprint. The secret itself is never logged. To check that you configured the right secret, compare the fingerprint with `printf %s "$ZM_RTMS_WEBHOOK_SECRET" | sha256sum | cut -c1-8` (on macOS use `shasum -a 256` instead of `sha256sum`).
+The warning then includes the first 12 hex characters of the received and computed signatures (`received`, `computedPrefix`, plus `prefixesMatch`), the timestamp, the current time and skew, the body length, the first and last 100 body characters, and the secret's length plus the first 8 hex characters of its SHA-256 fingerprint. The secret itself is never logged. To check that you configured the right secret, compare the fingerprint with `printf %s "$ZM_RTMS_WEBHOOK_SECRET" | sha256sum | cut -c1-8` (on macOS use `shasum -a 256` instead of `sha256sum`).
 
 Common causes: using the OAuth Client Secret instead of the Secret Token, middleware that re-serializes the body, and clock skew of more than 300 seconds.
 
@@ -203,9 +203,9 @@ app.all("/zoom/webhook", webhookHandler);
 app.listen(8080);
 ```
 
-- **Health checks:** `GET` and `HEAD` on the webhook path return `200 {"status":"ok"}`, which suits ALB, Kubernetes and GCP probes (before v1.2 they returned `404`). Other non-POST methods get `405`, and other paths get `404`.
-- **Routing:** the path is matched against the pathname, so query strings are ignored. Under a sub-router (`app.use("/zoom", router)`), pass the full path (`"/zoom/webhook"`). It matches because `req.originalUrl` is checked too.
-- **Body parsing:** when middleware has already read the body, the handler uses `req.rawBody` if present and otherwise `req.body`. Without a verify hook, a parsed body is re-serialized with `JSON.stringify`. That works for typical payloads, but raw bytes are safer. `maxBodySize` only applies when the handler reads the body itself.
+- **Health checks:** `GET` and `HEAD` on the webhook path return `200 {"status":"ok"}`, which suits ALB, Kubernetes and GCP probes. Other non-POST methods get `405`, and other paths get `404`.
+- **Routing:** the path is matched against the pathname, so query strings are ignored. Under a sub-router (`app.use("/zoom", router)`), pass the full path (`"/zoom/webhook"`).
+- **Body parsing:** when middleware has already read the body, the handler uses `req.rawBody` if present and otherwise `req.body`. Without a verify hook, a parsed body is re-serialized with `JSON.stringify`. Pass raw bytes where possible. `maxBodySize` only applies when the handler reads the body itself.
 - **Responses:** invalid JSON, JSON that is not an object, or a payload without a string `event` field gets `400`.
 
 `createWebhookHandler` also accepts the raw `(payload, req, res)` form for custom responses.
@@ -260,7 +260,7 @@ client.join({
 
 ## Client Lifecycle & Polling
 
-After a successful `join()`, the client polls the SDK on a timer. The default interval is **10 ms**. Before v1.2 it was `0`, a busy ~1 ms timer.
+After a successful `join()`, the client polls the SDK on a timer. The default interval is **10 ms**.
 
 ```javascript
 // Set the interval per client (milliseconds; 0 = poll on every event-loop tick)
@@ -277,7 +277,7 @@ client.leave();
 ```
 
 - Polling stops automatically when the SDK reports that the session ended (meeting ended, stream stopped, …). This happens after your `onLeave` callback returns.
-- `release()` stops polling first, so a poll timer can never call into a released handle. It is idempotent, and `poll()` after release is a no-op.
+- `release()` stops polling. It is idempotent, and `poll()` after release is a no-op.
 - A released client cannot be reused. `join()` throws `join failed: client has been released (create a new Client)`. Create a new `Client` for every connection.
 - `rtms.uninitialize()` (or `rtms.Client.uninitialize()`) shuts the SDK down. A later `join()` initializes it again.
 - `pollInterval` must be a non-negative number. Other values throw a `TypeError`.
@@ -418,17 +418,17 @@ The first argument is the proxy type (`"http"`). The second argument is the full
 
 ## Connection Options (SRT, Protobuf, Encryption)
 
-These options control how the SDK connects to Zoom. Call them **before** `join()`. Each returns `true`, and each throws `… must be called before join()` if called after joining. The defaults (WebSocket, JSON, no application-layer encryption) behave exactly as in v1.1.
+These options control how the SDK connects to Zoom. Call them **before** `join()`. Each returns `true`, and each throws `… must be called before join()` if called after joining. The defaults are WebSocket, JSON and no application-layer encryption.
 
 ```javascript
 const client = new rtms.Client();
 
-// Media transport: WEBSOCKET (default) or SRT. Linux (RTMS SDK 2026-11)
+// Media transport: WEBSOCKET (default) or SRT (Linux only)
 if (rtms.SdkFeatures.SRT) {
     client.setTransportProtocol(rtms.TransportProtocol.SRT);
 }
 
-// Signaling message format: JSON (default) or PROTOBUF. Linux (RTMS SDK 2026-11)
+// Signaling message format: JSON (default) or PROTOBUF (Linux only)
 if (rtms.SdkFeatures.PROTOBUF) {
     client.setMessageFormat(rtms.MessageFormat.PROTOBUF);
 }
@@ -441,17 +441,17 @@ client.join(payload);
 
 | Method | Values | Platforms |
 |---|---|---|
-| `setTransportProtocol(p)` | `TransportProtocol.WEBSOCKET` (1, default), `TransportProtocol.SRT` (5) | SRT: Linux (RTMS SDK 2026-11) |
-| `setMessageFormat(f)` | `MessageFormat.JSON` (1, default), `MessageFormat.PROTOBUF` (2) | PROTOBUF: Linux (RTMS SDK 2026-11) |
+| `setTransportProtocol(p)` | `TransportProtocol.WEBSOCKET` (1, default), `TransportProtocol.SRT` (5) | SRT: Linux |
+| `setMessageFormat(f)` | `MessageFormat.JSON` (1, default), `MessageFormat.PROTOBUF` (2) | PROTOBUF: Linux |
 | `setApplicationLayerEncryption(b)` | `true` / `false` (default) | Linux and macOS |
 
-- **macOS:** the darwin-arm64 build ships the older RTMS SDK. SRT and PROTOBUF throw `SRT transport is not supported by the RTMS SDK on this platform (darwin-arm64)` and `Protobuf message format is not supported by the RTMS SDK on this platform (darwin-arm64)`. Check `rtms.SdkFeatures` (`{ SET_OPTION, SRT, PROTOBUF, CHAT, CHANNEL_ID }`, each `0` or `1`) and `rtms.SDK_PLATFORM` (`"linux-x64"` or `"darwin-arm64"`) before using these options.
+- **macOS:** SRT and PROTOBUF throw `SRT transport is not supported by the RTMS SDK on this platform (darwin-arm64)` and `Protobuf message format is not supported by the RTMS SDK on this platform (darwin-arm64)`. Check `rtms.SdkFeatures` (`{ SET_OPTION, SRT, PROTOBUF, CHAT, CHANNEL_ID }`, each `0` or `1`) and `rtms.SDK_PLATFORM` (`"linux-x64"` or `"darwin-arm64"`) before using these options.
 - **SRT and proxies:** SRT cannot be combined with `setProxy()`. Calling both throws `SRT transport cannot be combined with a proxy`, in either order.
-- **Protobuf** is new in this SDK release, so test it before relying on it in production. Event data delivered to `onEventEx` is still JSON.
+- **Protobuf:** event data delivered to `onEventEx` is still JSON.
 
 ## Meeting Chat
 
-> **Linux (RTMS SDK 2026-11).** On macOS, `onChatData` returns `false`, logs a warning, and the callback never fires.
+> **Linux only.** On macOS, `onChatData` returns `false`, logs a warning, and the callback never fires.
 
 ```javascript
 const supported = client.onChatData((data, size, timestamp, metadata) => {
@@ -463,8 +463,7 @@ if (!supported) console.warn(`Chat is not available on ${rtms.SDK_PLATFORM}`);
 client.enableChat(false);
 ```
 
-- `data` is a `Buffer` with the chat content exactly as the SDK delivers it.
-- **Chat metadata is currently empty or unreliable** (Zoom SDK limitation). Do not rely on `metadata.userName` or `metadata.userId` for chat messages yet.
+- `data` is a `Buffer` with the chat content.
 - Private chat group events (`EventType.CHAT_GROUP_CREATE` … `CHAT_GROUP_MEMBER_STATUS_UPDATE`, or the flat `rtms.EVENT_CHAT_GROUP_*` constants) can be subscribed with `subscribeEvent()` and received through `onEventEx`.
 
 ## ZCC: identify speakers with channelId
@@ -478,7 +477,7 @@ client.onTranscriptData((data, size, timestamp, metadata) => {
 });
 ```
 
-`channelId` requires Linux (RTMS SDK 2026-11). It is `""` on macOS and whenever the SDK does not provide it (check `rtms.SdkFeatures.CHANNEL_ID`). See the [ZCC guide](zcc.md) for engagement events and payloads.
+`channelId` requires Linux. It is `""` on macOS (check `rtms.SdkFeatures.CHANNEL_ID`). See the [ZCC guide](zcc.md) for engagement events and payloads.
 
 ## Individual Video Streams
 
@@ -530,7 +529,7 @@ client.onParticipantEvent((event, timestamp, participants) => {
 | `rtms.EventCode` | Globally unique event codes: common `0–999`, meeting `1000–1999` (e.g. `MEETING_ACTIVE_SPEAKER_CHANGE` = 1000), ZCC `2000–2999` (e.g. `ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT` = 2021), Zoom Phone `3000–3999` (e.g. `ZP_CALL_TRANSFER_COMPLETED` = 3003) |
 | `rtms.EVENT_*` | Flat aliases for `EventType` values (e.g. `EVENT_PARTICIPANT_VIDEO_ON`, `EVENT_CHAT_GROUP_CREATE`) |
 
-`EventType` and `ZccVoiceEventType` use the legacy V1 numbering, which is unique only **within** a product. For example, `EventType.PARTICIPANT_VIDEO_ON` and `ZccVoiceEventType.CONSUMER_ANSWERED` are both `8`. When you store, log or route events from several products, key them by `EventCode`. For ZCC, `EventCode` = `ZccVoiceEventType` value + 1992:
+`EventType` and `ZccVoiceEventType` use per-product numbering, which is unique only **within** a product. For example, `EventType.PARTICIPANT_VIDEO_ON` and `ZccVoiceEventType.CONSUMER_ANSWERED` are both `8`. When you store, log or route events from several products, key them by `EventCode`. For ZCC, `EventCode` = `ZccVoiceEventType` value + 1992:
 
 ```javascript
 // ZCC: subscribe with ZccVoiceEventType instead of the deprecated EVENT_CONSUMER_* constants
@@ -542,11 +541,11 @@ client.subscribeEvent([
 rtms.EventCode.ZCC_VOICE_QUEUE_WAITING === rtms.ZccVoiceEventType.QUEUE_WAITING + 1992; // true
 ```
 
-> **Deprecated (#115):** the ZCC entries in `EventType` (`CONSUMER_ANSWERED`, `CONSUMER_END`, `USER_ANSWERED`, `USER_END`, `USER_HOLD`, `USER_UNHOLD`) and the flat `EVENT_CONSUMER_*` / `EVENT_USER_*` constants overlap meeting values. They still work, but they will be removed in 2.0. Use `ZccVoiceEventType` or `EventCode` instead.
+> **Deprecated (#115):** the ZCC entries in `EventType` (`CONSUMER_ANSWERED`, `CONSUMER_END`, `USER_ANSWERED`, `USER_END`, `USER_HOLD`, `USER_UNHOLD`) and the flat `EVENT_CONSUMER_*` / `EVENT_USER_*` constants overlap meeting values. Use `ZccVoiceEventType` or `EventCode` instead.
 
 ## Diagnosing Event Subscriptions
 
-Subscriptions made before `join()` (including those made automatically by helpers such as `onActiveSpeakerEvent` and `onParticipantEvent`) are queued and sent when the join is confirmed. If the SDK rejects them, the rejection is logged at `WARN` and recorded. Before v1.2 such rejections were dropped silently.
+Subscriptions made before `join()` (including those made automatically by helpers such as `onActiveSpeakerEvent` and `onParticipantEvent`) are queued and sent when the join is confirmed. If the SDK rejects them, the rejection is logged at `WARN` and recorded.
 
 ```javascript
 client.subscribeEvent([rtms.EVENT_ACTIVE_SPEAKER_CHANGE]);
@@ -560,8 +559,7 @@ client.onJoinConfirm((reason) => {
 ```
 
 - `subscribeEvent()` throws a `TypeError` for non-number elements (`Event types must be numbers (got undefined at index 0) …`). This usually means a misspelled constant.
-- Negative ids log a warning and are still sent. The server may reject the whole subscription.
-- Events `1` (`FIRST_PACKET_TIMESTAMP`) and `7` (`MEDIA_CONNECTION_INTERRUPTED`) may arrive without a subscription. If other subscribed events never arrive, try subscribing without them.
+- Negative ids log a warning and are still sent.
 
 For the full picture, run with `ZM_RTMS_LOG_LEVEL=trace`:
 
@@ -577,7 +575,7 @@ events   | 2026-11-23T10:00:05.000Z | TRACE | [<stream id>] on_event_ex {"event_
 
 ## Reconnection
 
-A released client cannot rejoin, so create a **new** `Client` for every attempt. Keep the latest webhook payload for each `rtms_stream_id`. The join signature is generated deterministically from it, so you can reuse it for each retry. Handle three cases:
+A released client cannot rejoin, so create a **new** `Client` for every attempt. Keep the latest webhook payload for each `rtms_stream_id` and reuse it for each retry. Handle three cases:
 
 1. A new `*.rtms_started` for a stream you already know (new `server_urls`): leave the old client and join with the new payload.
 2. A `meeting.rtms_interrupted` webhook: reconnect with backoff.
@@ -721,7 +719,7 @@ Polling stops automatically when the SDK reports that the session ended, so work
 
 ## Logging
 
-The SDK logs at `info` by default. The level applies to the JavaScript wrapper **and** the native C++ core.
+The SDK logs at `info` by default. The level applies to both the JavaScript and native layers of the SDK.
 
 ```bash
 ZM_RTMS_LOG_LEVEL=debug     # off | error | warn | info | debug | trace
@@ -734,7 +732,7 @@ rtms.configureLogger({ level: rtms.LogLevel.DEBUG, format: rtms.LogFormat.JSON }
 rtms.configureLogger({ level: rtms.LogLevel.OFF });   // silence everything, including the native core
 ```
 
-`LogLevel`: `OFF` (-1), `ERROR` (0), `WARN` (1), `INFO` (2), `DEBUG` (3), `TRACE` (4). ERROR and WARN go to stderr and everything else to stdout. Timestamps are ISO-8601 UTC. (The Python SDK's default print backend differs: it writes WARN to stdout and uses local time without milliseconds.)
+`LogLevel`: `OFF` (-1), `ERROR` (0), `WARN` (1), `INFO` (2), `DEBUG` (3), `TRACE` (4). ERROR and WARN go to stderr and everything else to stdout. Timestamps are ISO-8601 UTC.
 
 **JSON format** (for Cloud Logging, CloudWatch, Datadog, …) writes one object per line:
 
@@ -773,7 +771,7 @@ rtms.configureLogger({
 
 Each record has `{ timestamp, level, levelName, component, message, details?, streamId?, source }`, where `source` is `'js'` or `'native'`. If a sink throws, the error is ignored, so a broken sink never breaks the SDK.
 
-**Zoom SDK log files (Linux):** the Zoom RTMS SDK writes its own rotating log files to `./logs`, relative to the working directory. If that directory is missing, it prints `failed to open file ... errno = 2`. Set `ZM_RTMS_SDK_LOG_FILES=true` to have the wrapper create `./logs` at initialization. The files can total several hundred MB, so in containers mount a volume (for example `RUN mkdir -p /app/logs` plus a volume, or a Kubernetes `emptyDir`). The SDK cannot relocate or disable these files; that has been requested from Zoom.
+**SDK log files (Linux):** the SDK writes rotating log files to `./logs`, relative to the working directory. If that directory is missing, it prints `failed to open file ... errno = 2`. Set `ZM_RTMS_SDK_LOG_FILES=true` to create `./logs` at initialization. The files can total several hundred MB, so in containers mount a volume (for example `RUN mkdir -p /app/logs` plus a volume, or a Kubernetes `emptyDir`).
 
 ## Environment Variables
 
@@ -791,7 +789,7 @@ Each record has `{ timestamp, level, levelName, component, message, details?, st
 | `ZM_RTMS_LOG_FORMAT` | No | `progressive` | Log format: `progressive` or `json` |
 | `ZM_RTMS_LOG_ENABLED` | No | `true` | Enable/disable SDK logging |
 | `ZM_RTMS_LOG_SINK` | No | — | `stderr` writes native core records synchronously to stderr (crash debugging) |
-| `ZM_RTMS_SDK_LOG_FILES` | No | `false` | Linux: `true` creates `./logs` at initialization for the Zoom SDK's rotating log files |
+| `ZM_RTMS_SDK_LOG_FILES` | No | `false` | Linux: `true` creates `./logs` at initialization for the SDK's rotating log files |
 
 ## Related
 

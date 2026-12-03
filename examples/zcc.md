@@ -10,7 +10,7 @@ Key differences:
 - Webhook event: `contact_center.voice_rtms_started` instead of `meeting.rtms_started`
 - Stop event: `contact_center.voice_rtms_stopped` instead of `meeting.rtms_stopped`
 - Sessions are identified by `engagement_id` instead of `meeting_uuid`. Pass the webhook payload to `join()` as-is.
-- **Audio and transcript frames carry no user id or name.** `metadata.userName` is `""` and `metadata.userId` isn't meaningful. Use `metadata.channelId` to attribute speech (see [Identifying Speakers](#identifying-speakers-with-channelid)).
+- **Audio and transcript frames carry no user id or name.** `metadata.userName` is `""` and `metadata.userId` doesn't identify the speaker. Use `metadata.channelId` to attribute speech (see [Identifying Speakers](#identifying-speakers-with-channelid)).
 - Subscribe to engagement events with `ZccVoiceEventType`, not `EventType`, and use `EventCode` to key events across products (see [Engagement Events](#engagement-events)).
 
 > **Audio Configuration:** This SDK uses different default audio parameters than the raw RTMS WebSocket protocol. See [Audio Configuration](meetings.md#audio-configuration) in the Meetings documentation for details.
@@ -110,7 +110,7 @@ rtms.run()
 
 ## Identifying Speakers with channelId
 
-> **Linux (RTMS SDK 2026-11).** On macOS (RTMS SDK macos-1.0.4), `channelId` is always `""`. Check `rtms.SdkFeatures.CHANNEL_ID` (Node.js) or `rtms.SDK_FEATURES['CHANNEL_ID']` (Python).
+> **Linux only.** On macOS, `channelId` is always `""`. Check `rtms.SdkFeatures.CHANNEL_ID` (Node.js) or `rtms.SDK_FEATURES['CHANNEL_ID']` (Python).
 
 Zoom Contact Center audio and transcript frames don't carry a user id or name, so `metadata.userName` can't tell the consumer and the agent apart. Each frame's `metadata.channelId` identifies the channel it came from. In Python, `metadata.channelId` and its snake_case alias `metadata.channel_id` are the same value.
 
@@ -132,11 +132,11 @@ def on_audio(data, size, timestamp, metadata):
     buffers.setdefault(metadata.channel_id or 'unknown', bytearray()).extend(data)
 ```
 
-Treat `channelId` like any other value from Zoom: sanitize it before using it in a file name, and never pass it to a shell. See [Security](node.md#security) (Node.js) and [Handling Webhook Values Safely](python.md#handling-webhook-values-safely) (Python).
+Treat `channelId` like any other webhook or metadata field: sanitize it before using it in a file name, and never pass it to a shell. See [Security](node.md#security) (Node.js) and [Handling Webhook Values Safely](python.md#handling-webhook-values-safely) (Python).
 
 ## Engagement Events
 
-Use `ZccVoiceEventType` to subscribe to Contact Center voice events and to compare `event_type` in `onEventEx` / `on_event_ex`. It covers the full V1 ZCC numbering (`UNDEFINED` = 0, then 8–34), from `CONSUMER_ANSWERED` (8), `USER_HOLD`, transfer, monitor, and conference events through the newer `CONFERENCE_PARTICIPANT_LEFT` (29), `FLOW_ENTER` (30), `FLOW_EXIT` (31), `DTMF_STARTED` (32), `DTMF_ENDED` (33), and `QUEUE_WAITING` (34).
+Use `ZccVoiceEventType` to subscribe to Contact Center voice events and to compare `event_type` in `onEventEx` / `on_event_ex`. It covers the full ZCC event numbering (`UNDEFINED` = 0, then 8–34), from `CONSUMER_ANSWERED` (8), `USER_HOLD`, transfer, monitor, and conference events through `CONFERENCE_PARTICIPANT_LEFT` (29), `FLOW_ENTER` (30), `FLOW_EXIT` (31), `DTMF_STARTED` (32), `DTMF_ENDED` (33), and `QUEUE_WAITING` (34).
 
 ```javascript
 client.subscribeEvent([
@@ -169,9 +169,9 @@ def on_event(raw):
         print('Agent put the customer on hold')
 ```
 
-V1 event types are only unique **within** a product: `ZccVoiceEventType.CONSUMER_ANSWERED` and the meeting event `EventType.PARTICIPANT_VIDEO_ON` are both `8`. When you store, log, or route events from several products together, key them by `EventCode`, whose values are globally unique: common 0–999, meeting 1000–1999, ZCC 2000–2999 (for example `EventCode.ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT` = 2021), and Zoom Phone 3000–3999. For ZCC, `EventCode` = `ZccVoiceEventType` value + 1992.
+`EventType` and `ZccVoiceEventType` values are only unique **within** a product: `ZccVoiceEventType.CONSUMER_ANSWERED` and the meeting event `EventType.PARTICIPANT_VIDEO_ON` are both `8`. When you store, log, or route events from several products together, key them by `EventCode`, whose values are globally unique: common 0–999, meeting 1000–1999, ZCC 2000–2999 (for example `EventCode.ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT` = 2021), and Zoom Phone 3000–3999. For ZCC, `EventCode` = `ZccVoiceEventType` value + 1992.
 
-> **Deprecated ([#115](https://github.com/zoom/rtms/issues/115)):** the ZCC entries in `EventType` (`CONSUMER_ANSWERED`, `CONSUMER_END`, `USER_ANSWERED`, `USER_END`, `USER_HOLD`, `USER_UNHOLD`) and the flat `EVENT_CONSUMER_*` / `EVENT_USER_*` constants overlap meeting values. They still work with unchanged values, but they will be removed in 2.0. Use the same-named `ZccVoiceEventType` members, or `EventCode`, instead.
+> **Deprecated ([#115](https://github.com/zoom/rtms/issues/115)):** the ZCC entries in `EventType` (`CONSUMER_ANSWERED`, `CONSUMER_END`, `USER_ANSWERED`, `USER_END`, `USER_HOLD`, `USER_UNHOLD`) and the flat `EVENT_CONSUMER_*` / `EVENT_USER_*` constants overlap meeting values. Use the same-named `ZccVoiceEventType` members, or `EventCode`, instead.
 
 ## Use Cases
 

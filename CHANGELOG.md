@@ -5,28 +5,25 @@ All notable changes to the Zoom RTMS SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.2.0] - Unreleased
-
-1.2 is non-breaking: every new feature is opt-in, and existing 1.1 code keeps working. Two defaults change, and Python parameter validation now actually runs (see **Changed**). Python 3.10 is no longer supported (see **Removed**).
+## [1.2.0] - 2026-12-03
 
 ### Platform Notes
 
-- **linux-x64** builds against the Zoom RTMS SDK **2026-11** drop (the "options API"). SRT transport, protobuf, meeting chat, ZCC `channelId`, AI-interpreter user ids, and voice-clone consent all need this SDK.
-- **darwin-arm64** still ships with RTMS SDK **macos-1.0.4**. SRT and protobuf throw `"<feature> is not supported by the RTMS SDK on this platform (darwin-arm64)"`, the chat callback never fires, and `channelId` is always `""`. Application-layer encryption works on both platforms.
+- **linux-x64** builds against RTMS SDK **2026-11**. SRT transport, protobuf, meeting chat, ZCC `channelId`, AI-interpreter user ids, and voice-clone consent all need this SDK.
+- **darwin-arm64** ships with RTMS SDK **macos-1.0.4**. SRT and protobuf throw `"<feature> is not supported by the RTMS SDK on this platform (darwin-arm64)"`, the chat callback never fires, and `channelId` is always `""`. Application-layer encryption works on both platforms.
 - Check support at runtime with `rtms.SdkFeatures` (Node.js) or `rtms.SDK_FEATURES` (Python). Both hold `{ SET_OPTION, SRT, PROTOBUF, CHAT, CHANNEL_ID }` as `0`/`1` flags. `rtms.SDK_PLATFORM` is `"linux-x64"` or `"darwin-arm64"`.
 
 ### Added
 
 #### Connection Options (Linux, RTMS SDK 2026-11)
 - **SRT transport**: `setTransportProtocol(rtms.TransportProtocol.SRT)` / `set_transport_protocol(...)`. `TransportProtocol` is `{ WEBSOCKET: 1, SRT: 5 }`. SRT can't be combined with `setProxy()` / `set_proxy()`; either order throws `"SRT transport cannot be combined with a proxy"`
-- **Protobuf messages (experimental)**: `setMessageFormat(rtms.MessageFormat.PROTOBUF)` / `set_message_format(...)`. `MessageFormat` is `{ JSON: 1, PROTOBUF: 2 }`. This is new in the SDK, so test it before using it in production. Event JSON passed to `onEventEx` stays JSON
+- **Protobuf messages**: `setMessageFormat(rtms.MessageFormat.PROTOBUF)` / `set_message_format(...)`. `MessageFormat` is `{ JSON: 1, PROTOBUF: 2 }`. Event JSON passed to `onEventEx` stays JSON
 - **Application-layer encryption**: `setApplicationLayerEncryption(true)` / `set_application_layer_encryption(True)`. Works on both platforms
 - All three must be called before `join()` and throw `"... must be called before join()"` afterwards. Node.js methods return `true`; Python methods return `None` and raise `RTMSException` for invalid or unsupported values. Defaults are unchanged: WebSocket, JSON, encryption off
 
 #### Meeting Chat (Linux, RTMS SDK 2026-11)
 - **`onChatData()` / `on_chat_data()`**: Chat callback `(buffer, size, timestamp, metadata)`. On Node.js it returns `false` and logs a warning where chat is unsupported; on Python it logs a warning. Python chat callbacks support executor and async dispatch like the other data callbacks
 - **`enableChat()` / `enable_chat()`**: Turns chat data on or off
-- Chat metadata is currently empty or unreliable on the SDK side, so don't rely on `metadata.userName` or `metadata.userId` for chat yet
 
 #### Metadata
 - **`metadata.channelId`** (Python also `channel_id`): Zoom Contact Center channel id (Linux, RTMS SDK 2026-11; `""` elsewhere). ZCC audio and transcripts carry no user id or name, so use `channelId` to attribute speech ([#126](https://github.com/zoom/rtms/issues/126))
@@ -55,11 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`getSubscribedEvents()` / `getPendingEvents()` / `getFailedSubscriptions()`** (Python: `get_subscribed_events()`, `get_pending_events()`, `get_failed_subscriptions()`): Show which event types the SDK accepted, which are still queued until join confirm, and which it rejected
 
 #### Logging ([#119](https://github.com/zoom/rtms/issues/119), [#121](https://github.com/zoom/rtms/issues/121), [#123](https://github.com/zoom/rtms/issues/123))
-- **Native core logs**: `ZM_RTMS_LOG_LEVEL` (`off|error|warn|info|debug|trace`) now also controls the C++ core. Its records go into the wrapper logger with component names (`core`, `events`, `config`, `media`, `session`, `video`, `callback`) and the RTMS stream id. They cover event subscriptions with exact ids and SDK return codes, join/leave lifecycle, `set_option` values, `on_event_ex` payloads, and the first media frame of each type
+- **Native core logs**: `ZM_RTMS_LOG_LEVEL` (`off|error|warn|info|debug|trace`) now also controls the C++ core. Its records go into the same logger with component names (`core`, `events`, `config`, `media`, `session`, `video`, `callback`) and the RTMS stream id. They cover event subscriptions with exact ids and SDK return codes, join/leave lifecycle, `set_option` values, `on_event_ex` payloads, and the first media frame of each type
 - **`ZM_RTMS_LOG_SINK=stderr`**: Writes native records to stderr synchronously, for crash debugging
 - **Node.js log sink**: `rtms.configureLogger({ level, format, enabled, sink })`, where `sink(record)` receives `{ timestamp, level, levelName, component, message, details?, streamId?, source }`. Use it to route logs into pino, winston, and others
 - **Python `logging` backend**: `ZM_RTMS_LOG_BACKEND=logging` or `rtms.configure_logger({'backend': 'logging'})` routes records to stdlib loggers `rtms.<component>` (TRACE is level 5, `rtms.TRACE_LOGGING_LEVEL`). `configure_logger({'sink': callable})` takes a custom sink. New `rtms.log_trace()`
-- **SDK log files**: `ZM_RTMS_SDK_LOG_FILES=true` creates `./logs` at initialize so the Linux SDK's rotating log files have somewhere to go. These files can total several hundred MB ([#121](https://github.com/zoom/rtms/issues/121))
+- **SDK log files**: `ZM_RTMS_SDK_LOG_FILES=true` creates `./logs` at initialize for the Linux SDK's rotating log files. These files can total several hundred MB ([#121](https://github.com/zoom/rtms/issues/121))
 
 #### Lifecycle
 - **Node.js `new rtms.Client({ pollInterval })`**: Sets the client's poll interval. `join({ pollInterval })` still overrides it ([#131](https://github.com/zoom/rtms/issues/131))
@@ -85,13 +82,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Node.js `release()`**: Stops polling first and is idempotent. `poll()` after release is a no-op, and `join()` after release throws `"client has been released (create a new Client)"`. Polling stops automatically when the SDK reports leave, after your `onLeave` callback ([#103](https://github.com/zoom/rtms/issues/103), [#131](https://github.com/zoom/rtms/issues/131))
 - **Python calls after `leave()` / `release()` throw, as on Node.js**: `subscribe_event`, `unsubscribe_event`, `set_proxy`, `set_transport_protocol`, `set_message_format`, `set_application_layer_encryption` and `subscribe_video` raise `RTMSException` `"<method> failed: client has been released (create a new Client)"`. In 1.1 they were silently buffered and never sent. `rtms.uninitialize()` also releases the GIL while the SDK shuts down
 - **Python leave handling**: `on_leave` is chained with an internal hook, and `EventLoop` stops polling a client once the SDK reports leave
-- **Python `set_audio_params` / `set_video_params` / `set_deskshare_params` validate enum fields**: In 1.1 the Python-side checks never ran (pybind objects have no `__dict__`), so invalid values went straight to the SDK. They now check `contentType`, `codec`, `sampleRate`, `channel`, `resolution` and `dataOpt` exactly as Node.js does, with the same messages, and raise `ValueError` for values that aren't `rtms.*` constants. This includes audio `dataOpt` values on video (and vice versa), video `contentType=RAW_AUDIO`, and deskshare `resolution=0`. Code that passes valid constants is unaffected. `DeskshareParams.data_opt` is accepted but ignored, because deskshare has no data option
-- **Build**: SDK headers are per platform (`lib/<platform>/include`). SDK releases are pinned in `package.json` `"rtmsSdk"` with SHA-256 verification, and CMake refuses mismatched headers and library
+- **Python `set_audio_params` / `set_video_params` / `set_deskshare_params` validate enum fields**: In 1.1 these checks were not applied, so invalid values went straight to the SDK. They now check `contentType`, `codec`, `sampleRate`, `channel`, `resolution` and `dataOpt` exactly as Node.js does, with the same messages, and raise `ValueError` for values that aren't `rtms.*` constants. This includes audio `dataOpt` values on video (and vice versa), video `contentType=RAW_AUDIO`, and deskshare `resolution=0`. Code that passes valid constants is unaffected. `DeskshareParams.data_opt` is accepted but ignored, because deskshare has no data option
+- **Build**: SDK headers are per platform (`lib/<platform>/include`), and CMake refuses mismatched headers and library
 - **Supported versions**: Node.js 22, 24, and 26 (26 is the recommended Active LTS; 22.0–22.13 load the N-API v9 prebuild). Python 3.11–3.15, with wheels `cp311`–`cp315` ([#132](https://github.com/zoom/rtms/issues/132))
 
 ### Deprecated
 
-- **ZCC entries in `EventType`** and the flat `EVENT_CONSUMER_*` / `EVENT_USER_*` constants. V1 event types are only unique within a product, so these overlap meeting values (for example `CONSUMER_ANSWERED` and `PARTICIPANT_VIDEO_ON` are both 8). Use `ZccVoiceEventType` or `EventCode` instead. They still work and are planned for removal in 2.0 ([#115](https://github.com/zoom/rtms/issues/115))
+- **ZCC entries in `EventType`** and the flat `EVENT_CONSUMER_*` / `EVENT_USER_*` constants. V1 event types are only unique within a product, so these overlap meeting values (for example `CONSUMER_ANSWERED` and `PARTICIPANT_VIDEO_ON` are both 8). Use `ZccVoiceEventType` or `EventCode` instead. They still work ([#115](https://github.com/zoom/rtms/issues/115))
 
 ### Removed
 
@@ -99,11 +96,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Python segfault when clients joined on different threads**: The C SDK must be called from the thread that initialized it; a join on any other thread crashed the process, and `rtms.uninitialize()` on any other thread never returned. Affected in 1.1: a second zero-config meeting in the same process, `EventLoopPool.run()` with more than one thread, and mixing event loops. Now:
+  - zero-config clients share one background thread instead of starting one per join (which also stops those threads from leaking)
+  - `EventLoopPool.run()` drives all of its loops on the calling thread, as `run_async()` already did; clients are still spread across loops, and `executor=` runs callbacks in parallel
+  - a join that would still land on another thread fails with an error naming both threads instead of crashing
+  - `rtms.uninitialize()` runs on the initializing thread when that is a running event loop, and otherwise logs why and returns `False` instead of hanging. It also returns `False` while a client is still joined (call `leave()` first), where it used to crash the next poll
+  - Node.js is unaffected (one JavaScript thread)
+- **Python client dropped when added to a running loop before `join()`**: The loop could pick the client up before `join()` stored its parameters and drop it with "no pending join params". It now waits up to 5 s for `join()`; a client added but never joined is still dropped with an error
 - **Transcript-only clients ignored `TranscriptParams`**: Transcript parameters are now passed to the SDK when transcript is the only media type ([#133](https://github.com/zoom/rtms/issues/133), PR #134 by ponharu)
+- **Subscribing to `EVENT_FIRST_PACKET_TIMESTAMP` (1) or `EVENT_MEDIA_CONNECTION_INTERRUPTED` (7) dropped other events**: These events are delivered without a subscription, and a subscription request that listed them was rejected as a whole, so none of its other events were delivered. They are no longer sent in subscription requests; `subscribeEvent` still accepts them and lists them in `getSubscribedEvents()`
+- **Event subscriptions and typed event callbacks with SRT or protobuf**: SRT and protobuf use signalling protocol V2, which identifies events by `event_code` instead of `event_type`. Subscriptions were rejected (`Invalid event code`), so no subscribed events arrived. Event types passed to `subscribeEvent` / `unsubscribeEvent` are now sent as event codes on V2, and `onParticipantEvent`, `onActiveSpeakerEvent`, `onSharingEvent`, `onMediaConnectionInterrupted` and `onUserUpdate` handle both formats. `onEventEx` still receives the payload unchanged
+- **`onUserUpdate` missed leaves**: `onUserUpdate` / `on_user_update` is now driven by the participant join and leave events, with one call per participant, so every join and leave is reported on both platforms. The callback signature and `USER_JOIN` / `USER_LEAVE` values are unchanged
 - **`tr_param` leak**: Fixed a leak on every media configuration ([#130](https://github.com/zoom/rtms/issues/130))
 - **`enableX(false)` disabled other media**: Fixed a bitmask bug where disabling one media type also disabled the others
 - **AI interpreter targets**: 100 targets are no longer dropped
-- **`config()` feature ids**: Now correct for the 2026-11 SDK
 - **Python subscriptions before `join()`**: Subscriptions such as `on_active_speaker_event` registered before `join()` were never sent; they are now replayed on join confirm
 - **Callbacks under the client mutex**: User callbacks no longer run while the client mutex is held, so Python callbacks can call client methods (e.g. `subscribe_event` inside `on_join_confirm`)
 - **Node.js crashes on a second session / after release**: Fixed with null guards and an idempotent `release()` ([#103](https://github.com/zoom/rtms/issues/103))
@@ -117,8 +123,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **Webhook signature verification** is built in. Set `ZM_RTMS_WEBHOOK_SECRET` to your Secret Token so forged events can't trigger `join()` or redirect the SDK to attacker-controlled `server_urls`
-- **`endpoint.url_validation` hardening**: The built-in handlers answer the challenge only for requests whose signature has been verified (with `verify` disabled the event is passed to your callback, as in 1.1), and they reject `plainToken` values that don't match `/^[A-Za-z0-9._~-]{8,128}$/`. Answering unverified challenges would let an attacker obtain valid signatures for forged bodies
+- **Webhook signature verification** is built in. Set `ZM_RTMS_WEBHOOK_SECRET` to your Secret Token so forged events can't trigger `join()`
+- **`endpoint.url_validation` hardening**: The built-in handlers answer the challenge only for requests whose signature has been verified (with `verify` disabled the event is passed to your callback, as in 1.1), and they reject `plainToken` values that don't match `/^[A-Za-z0-9._~-]{8,128}$/`.
 - **Request limits and error hygiene**: Webhook servers enforce a 1 MiB body limit (the Python server also a 10 s socket timeout), and they never echo exception text
 - **Guidance**: Docs now say never to pass `rtms_stream_id`, `meeting_uuid`, user ids, or `userName` to a shell or into file paths. Use `execFile`/`spawn` argument arrays (Node.js) or `subprocess.run([...])` without `shell=True` (Python), and sanitize with an allowlist such as `/[^A-Za-z0-9._-]/g` → `_`
 

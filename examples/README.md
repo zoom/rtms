@@ -32,19 +32,9 @@ All products support the same RTMS SDK API:
 - **Session Events** - Start, stop, pause, resume notifications
 - **Participant Events** - Join, leave, and status updates
 - **Webhook Integration** - Easy webhook handling with built-in server and signature verification (`ZM_RTMS_WEBHOOK_SECRET`)
-- **Meeting Chat** - Chat messages (Linux, RTMS SDK 2026-11)
+- **Meeting Chat** - Chat messages (Linux)
 
-## What's New in 1.2
-
-All 1.2 features are opt-in. See the [CHANGELOG](../CHANGELOG.md#120---unreleased) for the full list.
-
-- **Webhook signature verification**: Set `ZM_RTMS_WEBHOOK_SECRET` to your app's Secret Token. Every example here assumes it is set.
-- **Connection options**: SRT transport and protobuf messages (Linux, RTMS SDK 2026-11), and application-layer encryption (both platforms). See the [Node.js](node.md#connection-options-srt-protobuf-encryption) and [Python](python.md#connection-options-srt-protobuf-encryption) guides.
-- **Meeting chat** (Linux, RTMS SDK 2026-11): `onChatData` / `on_chat_data`. See [Meeting Chat](meetings.md#meeting-chat).
-- **ZCC speaker attribution** (Linux, RTMS SDK 2026-11): `metadata.channelId`, plus the `ZccVoiceEventType` and `EventCode` constants. See [ZCC](zcc.md).
-- **Reconnection, queue-based ingest, and logging**: See the [Node.js](node.md) and [Python](python.md) guides.
-
-On macOS (RTMS SDK macos-1.0.4), SRT, protobuf, chat, and `channelId` aren't available. Check `rtms.SdkFeatures` (Node.js) or `rtms.SDK_FEATURES` (Python) at runtime.
+On macOS, SRT, protobuf, chat, and `channelId` aren't available. Check `rtms.SdkFeatures` (Node.js) or `rtms.SDK_FEATURES` (Python) at runtime.
 
 ## Installation
 

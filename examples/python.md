@@ -41,7 +41,7 @@ For the specific event names for your product, see the [product guides](../READM
 
 ## Webhook Validation
 
-> **⚠️ Required for production.** Zoom signs every webhook with your app's **Secret Token**. Without verification, anyone who can reach your endpoint can send forged events, including `rtms_started` payloads that point the SDK at a server they control.
+> **⚠️ Required for production.** Zoom signs every webhook with your app's **Secret Token**. Without verification, anyone who can reach your endpoint can send forged events.
 
 ### Built-in verification (recommended)
 
@@ -80,7 +80,7 @@ def handle_webhook(payload):
     ...
 ```
 
-If no secret is configured, the server behaves as in v1.1 (no verification) and logs one warning: `Webhook signature verification is DISABLED…`.
+If no secret is configured, the server accepts requests without verifying them and logs one warning: `Webhook signature verification is DISABLED…`.
 
 ### Manual verification in a raw callback
 
@@ -90,8 +90,8 @@ Use a raw callback `(payload, request, response)` when you need your own verific
 import os
 import rtms
 
-# Deliberately NOT ZM_RTMS_WEBHOOK_SECRET: with that set, the built-in server
-# verifies before this callback runs, which makes this code redundant.
+# Uses a variable other than ZM_RTMS_WEBHOOK_SECRET: when that is set, the built-in
+# server verifies requests before this callback runs.
 SECRETS = [s for s in (os.environ.get('ZOOM_SECRET_TOKEN'),
                        os.environ.get('ZOOM_SECRET_TOKEN_PREVIOUS')) if s]
 
@@ -134,13 +134,13 @@ def handle_webhook(payload, request, response):
 rtms.run()
 ```
 
-Because no secret is configured on the server itself, it still logs the "verification is DISABLED" warning at startup. In this setup the warning is expected.
+This server has no secret configured, so it logs the `Webhook signature verification is DISABLED` warning at startup.
 
 - `rtms.verify_webhook_signature(payload, timestamp, signature, secret=None, tolerance_seconds=300)` returns `True` or `False`. It enforces the same 300 s replay window and raises `ValueError` when there is no secret: either pass one or set `ZM_RTMS_WEBHOOK_SECRET`.
 - `rtms.webhook_validation_response(plain_token, secret=None)` returns `{'plainToken': ..., 'encryptedToken': ...}`. It raises `ValueError` for tokens that don't match `^[A-Za-z0-9._~-]{8,128}$`.
 - camelCase aliases are `rtms.verifyWebhookSignature` and `rtms.webhookValidationResponse`.
 
-**Why raw bytes:** Zoom computes the HMAC over the exact body it sent. Parsing the body and serializing it again only works when your output matches those bytes exactly. If you only have the parsed `dict`, `verify_webhook_signature(payload_dict, ...)` serializes it with `json.dumps(payload, separators=(",", ":"), ensure_ascii=False)`, the same compact form JavaScript's `JSON.stringify` produces. That works for typical payloads, but numbers do not always round-trip. A body containing `1.0`, `1.50` or `1e3` can be serialized differently, and the signature check then fails. `str(payload)` never works, because it hashes Python's `dict` repr. Use `request.raw_body` in raw callbacks, or the request's raw body in your framework (see [Using Your Own Web Framework](#using-your-own-web-framework)).
+**Why raw bytes:** Zoom computes the HMAC over the exact body it sent. Parsing the body and serializing it again only works when your output matches those bytes exactly. If you only have the parsed `dict`, `verify_webhook_signature(payload_dict, ...)` serializes it with `json.dumps(payload, separators=(",", ":"), ensure_ascii=False)`, the same compact form JavaScript's `JSON.stringify` produces. That works for typical payloads, but numbers do not always round-trip. A body containing `1.0`, `1.50` or `1e3` can be serialized differently, and the signature check then fails. Use `request.raw_body` in raw callbacks, or the request's raw body in your framework (see [Using Your Own Web Framework](#using-your-own-web-framework)).
 
 ### Troubleshooting signature failures
 
@@ -274,7 +274,7 @@ The built-in server from `rtms.on_webhook_event` answers load-balancer and Kuber
 
 | Request | Response |
 |---|---|
-| `GET` or `HEAD` on the webhook path | `200 {"status": "ok"}` (v1.1 returned `501`) |
+| `GET` or `HEAD` on the webhook path | `200 {"status": "ok"}` |
 | `PUT`, `DELETE` or `PATCH` on the webhook path | `405` with an `Allow: GET, HEAD, POST` header |
 | Any other path | `404` |
 | `POST` without a `Content-Length` header | `411` |
@@ -439,8 +439,8 @@ client.set_transcript_params(params)
 
 Three connection options are available, all off by default:
 
-- **SRT transport**: Linux only (RTMS SDK 2026-11).
-- **Protobuf message format**: Linux only (RTMS SDK 2026-11).
+- **SRT transport**: Linux only.
+- **Protobuf message format**: Linux only.
 - **Application-layer encryption of media payloads**: works on Linux and macOS.
 
 Call these methods **before** `join()`. They return `None` and raise `RTMSException` (defined in the native module as `rtms._rtms.RTMSException`; it is not re-exported as `rtms.RTMSException`) for invalid values, unsupported features, or calls after `join()` (`... must be called before join()`).
@@ -462,8 +462,8 @@ client.join(payload['payload'])
 - `TransportProtocol` values: `WEBSOCKET` (1, default) and `SRT` (5). These are the only values the SDK accepts.
 - `MessageFormat` values: `JSON` (1, default) and `PROTOBUF` (2).
 - **SRT cannot be combined with `set_proxy()`.** Either call order raises `SRT transport cannot be combined with a proxy`.
-- **Protobuf is new and experimental.** It changes the format between the SDK and the server. The event JSON passed to `on_event_ex` is still JSON. Test it before you use it in production.
-- **macOS** builds still use RTMS SDK 1.0.4. There, SRT and Protobuf raise `<feature> is not supported by the RTMS SDK on this platform (darwin-arm64)`.
+- With `PROTOBUF`, the event JSON passed to `on_event_ex` is still JSON.
+- On **macOS**, SRT and Protobuf raise `<feature> is not supported by the RTMS SDK on this platform (darwin-arm64)`.
 - camelCase aliases: `setTransportProtocol`, `setMessageFormat`, `setApplicationLayerEncryption`.
 
 Check capabilities at runtime with `rtms.SDK_PLATFORM` (`'linux-x64'` or `'darwin-arm64'`) and `rtms.SDK_FEATURES`. `SDK_FEATURES` is a dict of `0`/`1` flags with the keys `SET_OPTION`, `SRT`, `PROTOBUF`, `CHAT` and `CHANNEL_ID`.
@@ -503,7 +503,7 @@ def on_video(data, size, timestamp, metadata):
 
 ## Meeting Chat
 
-Meeting chat is available on **Linux (RTMS SDK 2026-11)**. Registering `on_chat_data` turns chat delivery on. Like the other data callbacks, it returns `None`, works as a decorator, and supports executors and `async def` callbacks.
+Meeting chat is available on **Linux**. Registering `on_chat_data` turns chat delivery on. Like the other data callbacks, it returns `None`, works as a decorator, and supports executors and `async def` callbacks.
 
 ```python
 client = rtms.Client()
@@ -518,15 +518,14 @@ else:
 client.join(payload['payload'])
 ```
 
-- `data` holds the chat content as `bytes`, as delivered by the SDK.
-- **Don't rely on `metadata.userName` or `metadata.userId` for chat yet.** The Zoom SDK team reports that chat metadata is currently empty or unreliable.
+- `data` holds the chat content as `bytes`.
 - After `join()`, call `client.enable_chat(False)` to stop chat delivery and `client.enable_chat(True)` to resume it. The camelCase aliases are `onChatData` and `enableChat`.
 - On **macOS** (`SDK_FEATURES['CHAT'] == 0`), registering the callback logs a warning and the callback never fires.
 - Private chat group events are separate from chat data. Subscribe to them with `subscribe_event` and read them in `on_event_ex`. They are `EventType.CHAT_GROUP_CREATE`, `CHAT_GROUP_DELETE`, `CHAT_GROUP_MEMBERS_ADD`, `CHAT_GROUP_MEMBERS_DELETE` and `CHAT_GROUP_MEMBER_STATUS_UPDATE`, also available as flat `EVENT_CHAT_GROUP_*` constants.
 
 ## ZCC: identify speakers with channelId
 
-Zoom Contact Center audio and transcripts carry **no user id or name**, and `metadata.userName` is `""`. On **Linux (RTMS SDK 2026-11)**, use `metadata.channelId` to tell the speakers apart:
+Zoom Contact Center audio and transcripts carry **no user id or name**, and `metadata.userName` is `""`. On **Linux**, use `metadata.channelId` to tell the speakers apart:
 
 ```python
 @client.on_transcript_data
@@ -543,13 +542,13 @@ On macOS (`rtms.SDK_FEATURES['CHANNEL_ID'] == 0`), `channelId` is always `""`. T
 
 ## Event Constants
 
-Event numbers are only unique **within a product**. For example, `8` means `PARTICIPANT_VIDEO_ON` in a meeting and `CONSUMER_ANSWERED` in a Contact Center engagement. v1.2 adds `IntEnum` classes that keep the products apart:
+Event numbers are only unique **within a product**. For example, `8` means `PARTICIPANT_VIDEO_ON` in a meeting and `CONSUMER_ANSWERED` in a Contact Center engagement. These `IntEnum` classes keep the products apart:
 
 | Constant | Use for |
 |---|---|
 | `rtms.EventType` (flat `rtms.EVENT_*`) | Meeting, webinar and Video SDK events: `ACTIVE_SPEAKER_CHANGE`, `PARTICIPANT_JOIN`, `PARTICIPANT_LEAVE`, `SHARING_START`, `SHARING_STOP`, `MEDIA_CONNECTION_INTERRUPTED`, `PARTICIPANT_VIDEO_ON`, `PARTICIPANT_VIDEO_OFF`, and `CHAT_GROUP_*` (10–14) |
-| `rtms.ZccVoiceEventType` | Contact Center voice events in the V1 numbering: `CONSUMER_ANSWERED` (8) through `QUEUE_WAITING` (34). Includes `CONFERENCE_PARTICIPANT_LEFT` (29), `FLOW_ENTER`/`FLOW_EXIT` (30/31) and `DTMF_STARTED`/`DTMF_ENDED` (32/33) |
-| `rtms.EventCode` | Globally unique codes (RTMS SDK 2026-11): common 0–999, meeting 1000–1999 (e.g. `MEETING_ACTIVE_SPEAKER_CHANGE` = 1000), ZCC 2000–2999 (e.g. `ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT` = 2021), Zoom Phone 3000–3999 (e.g. `ZP_CALL_TRANSFER_COMPLETED` = 3003) |
+| `rtms.ZccVoiceEventType` | Contact Center voice events: `CONSUMER_ANSWERED` (8) through `QUEUE_WAITING` (34). Includes `CONFERENCE_PARTICIPANT_LEFT` (29), `FLOW_ENTER`/`FLOW_EXIT` (30/31) and `DTMF_STARTED`/`DTMF_ENDED` (32/33) |
+| `rtms.EventCode` | Globally unique codes: common 0–999, meeting 1000–1999 (e.g. `MEETING_ACTIVE_SPEAKER_CHANGE` = 1000), ZCC 2000–2999 (e.g. `ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT` = 2021), Zoom Phone 3000–3999 (e.g. `ZP_CALL_TRANSFER_COMPLETED` = 3003) |
 
 ```python
 import json
@@ -572,7 +571,7 @@ def on_event(raw):
 - `EventType.CONSUMER_ANSWERED`, `CONSUMER_END`, `USER_ANSWERED`, `USER_END`, `USER_HOLD` and `USER_UNHOLD`
 - `EVENT_CONSUMER_*` and `EVENT_USER_*`
 
-They still work, with unchanged values, but they overlap meeting values. Use the same-named `ZccVoiceEventType` members instead, or `EventCode`. They will be removed in 2.0.
+They overlap meeting values. Use the same-named `ZccVoiceEventType` members instead, or `EventCode`.
 
 Because these are `IntEnum`s, overlapping values become aliases. `rtms.EventType.CONSUMER_ANSWERED is rtms.EventType.PARTICIPANT_VIDEO_ON` is `True`, and `rtms.EventType.CHAT_GROUP_CREATE.name` returns `'USER_ANSWERED'`. Compare numbers within the right product's enum, and don't rely on `.name` to decide what an event means.
 
@@ -597,10 +596,9 @@ def on_join(reason):
 client.join(payload['payload'])
 ```
 
-- **Bug fix (v1.2):** in v1.1, Python silently dropped every subscription made before `join()`, including the automatic ones from the `on_*_event` helpers. They are now replayed.
 - If the SDK rejects a queued subscription, the rejection is logged at `WARN` and the event is added to `get_failed_subscriptions()`. After the join is confirmed, a rejected `subscribe_event` call raises `RTMSException`. The `on_*_event` helpers catch that and log a warning instead.
-- Negative event ids still get sent, but log a `WARN`.
-- Subscribing to `1` (`FIRST_PACKET_TIMESTAMP`) or `7` (`MEDIA_CONNECTION_INTERRUPTED`) logs a debug note, because the SDK may deliver these events without a subscription.
+- Negative event ids are sent but log a `WARN`.
+- Subscribing to `1` (`FIRST_PACKET_TIMESTAMP`) or `7` (`MEDIA_CONNECTION_INTERRUPTED`) logs a debug note.
 - To see each `subscribe_event` call with the exact ids and SDK return codes, set `ZM_RTMS_LOG_LEVEL=trace`. See [Logging](#logging).
 - camelCase aliases: `getSubscribedEvents`, `getPendingEvents`, `getFailedSubscriptions`.
 
@@ -759,7 +757,9 @@ Callbacks without an executor continue to run inline — identical to v1.0 behav
 
 ## Explicit Event Loops
 
-By default, `rtms.run()` and `rtms.run_async()` manage a single implicit event loop. For more control — multiple threads, custom routing, or independent loop lifecycles — use `EventLoop` and `EventLoopPool` directly.
+By default, `rtms.run()` and `rtms.run_async()` manage a single implicit event loop. For more control — custom routing or independent loop lifecycles — use `EventLoop` and `EventLoopPool` directly.
+
+**Use one event loop (or one pool) per process.** The SDK must run on the thread that initialized it, and the first join initializes it on its loop's thread. A join that would run on a different thread fails with an error, and `rtms.uninitialize()` returns `False` when the initializing thread can no longer run it. Every client on a loop is polled on that loop's thread, so a slow callback without an executor delays the rest; use `executor=` to run callbacks in parallel.
 
 ### EventLoop
 
@@ -802,7 +802,7 @@ A loop stops polling a client automatically once the SDK reports that the client
 
 ### EventLoopPool
 
-An `EventLoopPool` manages N `EventLoop` threads and routes each new client to a loop automatically:
+An `EventLoopPool` manages N `EventLoop`s and routes each new client to a loop automatically. `run()` and `run_async()` drive every loop on one thread; pair the pool with an executor for parallel callback work:
 
 ```python
 from concurrent.futures import ThreadPoolExecutor
@@ -824,14 +824,14 @@ def handle(payload):
     pool.add(client)           # routed to the loop with fewest clients
     client.join(payload['payload'])
 
-pool.run()                     # blocks; N-1 loops run as daemon threads
+pool.run()                     # blocks; drives every loop on this thread
 ```
 
 Constructor parameters:
 
 | Parameter | Default | Description |
 |---|---|---|
-| `threads` | 4 | Number of SDK I/O threads |
+| `threads` | 4 | Number of loops clients are spread over |
 | `poll_interval` | 0.01 | Seconds between poll cycles per loop |
 | `strategy` | `'least_loaded'` | `'least_loaded'` or `'round_robin'` |
 
@@ -840,7 +840,7 @@ Constructor parameters:
 | Method | Description |
 |---|---|
 | `add(client)` | Route a client to a loop per the strategy. Returns the assigned `EventLoop`. |
-| `run(stop_on_empty=False)` | Start N-1 loops as daemon threads, run the last on the current thread. |
+| `run(stop_on_empty=False)` | Block the current thread, driving every loop in turn. |
 | `run_async(stop_on_empty=False)` | Run all loops as concurrent asyncio coroutines. |
 | `stop()` | Stop all loops. |
 | `client_count` | Property — total clients across all loops. |
@@ -953,9 +953,9 @@ asyncio.run(main())
 - **Coroutine dispatch**: `asyncio.run_coroutine_threadsafe` bridges SDK callbacks to the loop that was running when the callback was registered, so register coroutine callbacks on that loop (here, in the async webhook handler) rather than in an `@rtms.on_webhook_event` callback
 - **Composable**: runs alongside any other async service on the same loop
 
-### Layer 4 — Multi-thread (EventLoopPool)
+### Layer 4 — Client routing (EventLoopPool)
 
-Appropriate for 25–100+ concurrent meetings in a single process. Distributes clients across N SDK I/O threads so no single thread is overwhelmed.
+Routes clients across N loops and reports per-loop client counts. All loops are driven on one thread, so use an executor for heavy callbacks.
 
 ```python
 from concurrent.futures import ThreadPoolExecutor
@@ -976,7 +976,7 @@ def handle(payload):
 pool.run()
 ```
 
-- **Thread count**: 1 thread per ~25 clients is a reasonable starting point
+- **Parallelism**: comes from `executor=`; the SDK itself is polled on one thread
 - **Routing**: `'least_loaded'` (default) or `'round_robin'`
 - **Monitoring**: `pool.client_count` and `loop.client_count` for load visibility
 - **Composable**: works with executor dispatch and `run_async()`
@@ -1060,14 +1060,14 @@ pool.run()                                    # or rtms.run() for a single loop
 | Prototyping / light callbacks | Layer 1 — inline |
 | CPU-bound (ASR, video) | Layer 2 — executor |
 | Async framework (FastAPI, aiohttp) | Layer 3 — run_async |
-| 25–100 concurrent meetings | Layer 4 — EventLoopPool |
+| Grouping clients across loops | Layer 4 — EventLoopPool |
 | Beyond single-process capacity | Layer 5 — queue-based ingest |
 
-All layers use the same `Client` API. You can mix layers — e.g. Layer 3 for the web server, Layer 2 executors for heavy callbacks, and Layer 4 for multi-threaded polling — without any API changes.
+All layers use the same `Client` API. You can mix layers — e.g. Layer 3 for the web server, Layer 2 executors for heavy callbacks, and Layer 4 for routing clients across loops — without any API changes.
 
 ## Logging
 
-Configure logging with environment variables or with `rtms.configure_logger(options)`. The level applies to both the Python wrapper and the native C++ core.
+Configure logging with environment variables or with `rtms.configure_logger(options)`. The level applies to both the Python layer and the native C++ core.
 
 ```python
 import rtms
@@ -1081,7 +1081,7 @@ rtms.configure_logger({
 })
 ```
 
-`LogLevel` values are `OFF` (-1), `ERROR`, `WARN`, `INFO` (default), `DEBUG` and `TRACE`. With `ZM_RTMS_LOG_LEVEL=off` or `LogLevel.OFF`, neither the wrapper nor the native core logs anything. The Zoom SDK's own log files on Linux are separate; see [Zoom SDK log files](#zoom-sdk-log-files-linux). Log your own messages with `rtms.log_trace`, `log_debug`, `log_info`, `log_warn` and `log_error`, each called as `(component, message, details=None)`.
+`LogLevel` values are `OFF` (-1), `ERROR`, `WARN`, `INFO` (default), `DEBUG` and `TRACE`. With `ZM_RTMS_LOG_LEVEL=off` or `LogLevel.OFF`, neither the Python layer nor the native core logs anything. The native SDK's log files on Linux are separate; see [Native SDK log files](#native-sdk-log-files-linux). Log your own messages with `rtms.log_trace`, `log_debug`, `log_info`, `log_warn` and `log_error`, each called as `(component, message, details=None)`.
 
 ### Route to the standard `logging` module
 
@@ -1130,7 +1130,7 @@ def json_sink(record):
 rtms.configure_logger({'level': 'info', 'sink': json_sink})
 ```
 
-For Cloud Logging, CloudWatch or Datadog, prefer a sink over `ZM_RTMS_LOG_FORMAT=json`. The `print` backend has some known differences from Node.js:
+For Cloud Logging, CloudWatch or Datadog, prefer a sink over `ZM_RTMS_LOG_FORMAT=json`. The `print` backend differs from Node.js:
 
 - Its timestamps use local time without milliseconds. Node.js uses ISO-8601 UTC.
 - It prints `WARN` to stdout and only `ERROR` to stderr. Node.js prints `WARN` to stderr.
@@ -1147,11 +1147,11 @@ Records from the C++ core are forwarded into the same logger. They arrive with `
 
 For crash debugging, set `ZM_RTMS_LOG_SINK=stderr` to write native records straight to stderr as they happen, so the last lines survive a crash.
 
-### Zoom SDK log files (Linux)
+### Native SDK log files (Linux)
 
-The Linux Zoom SDK writes rotating log files to `./logs`, relative to the working directory. When that directory is missing, it prints `failed to open file ... errno = 2`. Set `ZM_RTMS_SDK_LOG_FILES=true` to have the wrapper create `./logs` when it initializes.
+On Linux, the SDK writes rotating log files to `./logs`, relative to the working directory. When that directory is missing, it prints `failed to open file ... errno = 2`. Set `ZM_RTMS_SDK_LOG_FILES=true` to create `./logs` when the SDK initializes.
 
-These files can total several hundred MB, so mount a volume for them, for example `RUN mkdir -p /app/logs` in a Dockerfile or an `emptyDir` in Kubernetes. The SDK has no API to move or disable these files; we have asked Zoom for one.
+Mount a volume for them, for example `RUN mkdir -p /app/logs` in a Dockerfile or an `emptyDir` in Kubernetes.
 
 ## Environment Setup
 
@@ -1191,7 +1191,7 @@ ZM_RTMS_LOG_ENABLED=true
 | `ZM_RTMS_LOG_BACKEND` | `print` | `print` or `logging` (stdlib `logging`, loggers `rtms.<component>`) |
 | `ZM_RTMS_LOG_SINK` | — | Set `stderr` to write native core records to stderr as they happen (crash debugging) |
 | `ZM_RTMS_DEBUG_SIGNATURES` | `false` | Set `true` to log details of signature failures. **Logs can contain PII** |
-| `ZM_RTMS_SDK_LOG_FILES` | `false` | Linux: set `true` to create `./logs` for the Zoom SDK's rotating log files |
+| `ZM_RTMS_SDK_LOG_FILES` | `false` | Linux: set `true` to create `./logs` for the SDK's rotating log files |
 | `ZM_RTMS_ALLOW_ANY_SERVER_URL` | `false` | Set `true` to silence the warning for `server_urls` outside `wss://*.zoom.us` / `*.zoomgov.com` |
 
 ## Related
