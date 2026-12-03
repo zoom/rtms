@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- The bots' Chrome auto-selects the capture source by this exact title. -->
+  <title>rtms-e2e-share</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; font-family: -apple-system, Helvetica, Arial, sans-serif; }
+    body { background: #0b1d3a; color: #fff; display: grid; place-items: center; }
+    #stage { position: relative; width: 100vw; height: 100vh; }
+    canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    #label { position: absolute; left: 4vw; bottom: 4vh; font-size: 4vh; font-weight: 600; text-shadow: 0 2px 8px #000; }
+    #clock { position: absolute; right: 4vw; top: 4vh; font-size: 6vh; font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body>
+  <!-- Screen-share source for the RTMS probe: continuous motion so every
+       encoded deskshare frame differs. -->
+  <div id="stage">
+    <canvas id="c"></canvas>
+    <div id="label">RTMS probe screen share</div>
+    <div id="clock">00:00.0</div>
+  </div>
+  <script>
+    (function () {
+      'use strict';
+      const canvas = document.getElementById('c');
+      const ctx = canvas.getContext('2d');
+      const clock = document.getElementById('clock');
+      const t0 = performance.now();
+
+      function resize() {
+        canvas.width = innerWidth * devicePixelRatio;
+        canvas.height = innerHeight * devicePixelRatio;
+      }
+      addEventListener('resize', resize);
+      resize();
+
+      // A timer rather than requestAnimationFrame: rAF stops in hidden tabs.
+      function frame() {
+        const t = (performance.now() - t0) / 1000;
+        const w = canvas.width;
+        const h = canvas.height;
+        ctx.fillStyle = `hsl(${(t * 20) % 360}, 45%, 18%)`;
+        ctx.fillRect(0, 0, w, h);
+        // Bouncing bars and an orbiting disc.
+        for (let i = 0; i < 8; i += 1) {
+          const x = ((Math.sin(t * 0.9 + i) + 1) / 2) * (w - w / 10);
+          ctx.fillStyle = `hsl(${(i * 45 + t * 60) % 360}, 80%, 60%)`;
+          ctx.fillRect(x, (i * h) / 8, w / 10, h / 8 - 4);
+        }
+        ctx.beginPath();
+        ctx.arc(w / 2 + Math.cos(t * 2) * w * 0.3, h / 2 + Math.sin(t * 2) * h * 0.3, Math.min(w, h) * 0.08, 0, 2 * Math.PI);
+        ctx.fillStyle = '#fff';
+        ctx.fill();
+        const s = Math.floor(t);
+        clock.textContent = `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}.${Math.floor((t % 1) * 10)}`;
+      }
+      setInterval(frame, 1000 / 30);
+      frame();
+    })();
+  </script>
+</body>
+</html>

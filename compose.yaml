@@ -9,8 +9,10 @@ x-base: &base
     - SYS_PTRACE
   security_opt:
     - seccomp:unconfined
+  # Webhook port (ZM_RTMS_PORT, default 8080). `docker compose run` publishes it only
+  # with --service-ports or -p; the live probe passes -p for its Linux subjects.
   ports:
-    - "8080:8080"
+    - "${ZM_RTMS_PORT:-8080}:${ZM_RTMS_PORT:-8080}"
   volumes:
     - .:/tmp/rtms
     - ./logs:/tmp/rtms/logs
@@ -37,6 +39,9 @@ services:
       context: .
       args:
         TARGET: all  # Install all dependencies
+    environment:
+      - GITHUB_TOKEN  # optional: avoids GitHub API rate limits in check-deps.js
+      - PIP_ROOT_USER_ACTION=ignore  # containers run as root; silence pip's venv warning
     # Default command: run bash (for interactive use)
     # Override with: docker compose run build task <command>
     command: /bin/bash
@@ -52,7 +57,7 @@ services:
         TARGET: js
     environment:
       - GITHUB_TOKEN
-    command: sh -c "task setup && task build:js && npx jest tests/ts/"
+    command: sh -c "task setup && task build:js && npx jest tests/unit/ts/"
 
   test-py:
     <<: *base
@@ -60,7 +65,9 @@ services:
       context: .
       args:
         TARGET: py
-    command: sh -c "task build:py && pip install --find-links=dist/py rtms --quiet && pytest tests/py/test_rtms.py -v"
+    environment:
+      - PIP_ROOT_USER_ACTION=ignore  # containers run as root; silence pip's venv warning
+    command: sh -c "task build:py && pip install --find-links=dist/py rtms --quiet && pytest tests/unit/py/test_rtms.py tests/unit/py/test_v12.py -v"
 
   # =============================================================================
   # Docs Service - Documentation generation
@@ -73,6 +80,7 @@ services:
         TARGET: all
     environment:
       - GITHUB_TOKEN
+      - PIP_ROOT_USER_ACTION=ignore  # containers run as root; silence pip's venv warning
     command: sh -c "npm install && task setup && task build:py && pip install dist/py/*.whl && task docs:all"
     volumes:
       - .:/tmp/rtms

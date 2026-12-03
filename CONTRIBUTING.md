@@ -28,8 +28,8 @@ This project adheres to the Zoom Open Source Code of Conduct. By participating, 
 
 | Tool | Minimum Version | Recommended Version | Notes |
 |------|----------------|-------------------|--------|
-| **Node.js** | 20.3.0 | 24.x LTS | N-API v9 required |
-| **Python** | 3.10 | 3.13 | Type hints, performance |
+| **Node.js** | 22.20.0 (24.x: 24.5.0) | 26.x LTS | The Linux RTMS SDK needs a Node.js that bundles OpenSSL 3.5+ |
+| **Python** | 3.11 | 3.15 | Type hints, performance |
 | **CMake** | 3.25 | 3.28+ | Modern CMake features |
 | **Task** | 3.0 | 3.x latest | Build orchestration |
 | **Docker** | 20.0 | 28.5+ | For Linux builds (optional) |
@@ -64,19 +64,19 @@ task doctor
 ```
 
 This command checks:
-- ✓ Node.js version >= 20.3.0
-- ✓ Python version >= 3.10
+- ✓ Node.js version 22.20.0+ or 24.5.0+
+- ✓ Python version >= 3.11
 - ✓ CMake version >= 3.25
 - ✓ Docker version >= 20.0 (if installed)
 - ✓ Zoom RTMS SDK files present
 
 **Example output:**
 ```
-✓ node 24.11.1 (recommended)
-✓ python 3.13.0 (recommended)
-⚠ cmake 3.25.1 (works, but 3.28+ recommended)
+✓ node 26.13.1 (recommended)
+✓ python 3.15.2 (recommended)
+⚠ cmake 3.25.1 (works, but 3.28 recommended)
 ✓ docker 28.5.2 (recommended)
-✓ Zoom RTMS SDK found (darwin-arm64)
+✓ Zoom RTMS SDK found (darwin-arm64; headers: lib/darwin-arm64/include; no options API)
 
 ✓ All requirements met!
 ```
@@ -134,6 +134,8 @@ task build:linux              # Build all bindings for Linux (via Docker)
 # Testing
 task test:js                  # Run Node.js tests
 task test:py                  # Run Python tests
+task test:cpp                 # C++ core tests (mock SDK; SANITIZE=ON for ASan/UBSan)
+task test:cpp:linux           # C++ core tests in Linux Docker (linux-x64 SDK headers)
 task test:local               # Run all tests locally
 task test:linux               # Run all tests in Linux Docker
 
@@ -204,6 +206,15 @@ Ensure that:
 4. **Code is documented**: Update JSDoc/docstrings
 5. **Documentation builds**: `task docs:all` succeeds (if you changed APIs)
 
+### Automated live probe
+
+`tests/e2e/` contains a live end-to-end probe that creates a real meeting, starts it in your
+Zoom desktop client, joins browser bots that send audio, video, chat and screen share, and
+checks what both bindings receive on macOS and Linux. It needs a Zoom account set up once
+(see [tests/e2e/README.md](tests/e2e/README.md)) and runs on a macOS host:
+`task e2e:setup`, `task e2e:preflight`, then `task e2e:smoke` or `task e2e`.
+It is a maintainer tool and is not part of the published packages.
+
 ## Pull Request Process
 
 1. **Create a branch** for your feature or bugfix:
@@ -245,7 +256,7 @@ Ensure that:
 ### Python
 
 - Follow PEP 8 style guide
-- Support Python 3.10+ (minimum version)
+- Support Python 3.11+ (minimum version)
 - Use type annotations where appropriate (PEP 484)
 - Add docstrings to all public functions/classes
 

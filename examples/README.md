@@ -18,6 +18,10 @@ Broadcast-quality streams from Zoom Webinars
 Custom video experiences with RTMS access
 - [Video SDK Overview](videosdk.md)
 
+### Zoom Contact Center
+Real-time streams from Zoom Contact Center voice engagements
+- [ZCC Overview](zcc.md) - Speaker attribution with `channelId` and engagement events
+
 ## Common Features
 
 All products support the same RTMS SDK API:
@@ -27,7 +31,10 @@ All products support the same RTMS SDK API:
 - **Transcripts** - Live transcription data
 - **Session Events** - Start, stop, pause, resume notifications
 - **Participant Events** - Join, leave, and status updates
-- **Webhook Integration** - Easy webhook handling with built-in server
+- **Webhook Integration** - Easy webhook handling with built-in server and signature verification (`ZM_RTMS_WEBHOOK_SECRET`)
+- **Meeting Chat** - Chat messages (Linux)
+
+On macOS, SRT, protobuf, chat, and `channelId` aren't available. Check `rtms.SdkFeatures` (Node.js) or `rtms.SDK_FEATURES` (Python) at runtime.
 
 ## Installation
 
@@ -36,14 +43,14 @@ All products support the same RTMS SDK API:
 npm install @zoom/rtms
 ```
 
-Requirements: Node.js >= 20.3.0 (Node.js 24 LTS recommended)
+Requirements: Node.js 22.20.0+ or 24.5.0+ (Node.js 26 LTS recommended)
 
 ### Python
 ```bash
 pip install rtms
 ```
 
-Requirements: Python >= 3.10 (Python 3.12 or 3.13 recommended)
+Requirements: Python >= 3.11 (Python 3.14 or 3.15 recommended)
 
 ## Quick Start
 
@@ -54,12 +61,16 @@ Choose your product and language:
 | **Meetings** | [Quick Start](meetings.md) | [Quick Start](meetings.md) |
 | **Webinars** | [Overview](webinars.md) | [Overview](webinars.md) |
 | **Video SDK** | [Overview](videosdk.md) | [Overview](videosdk.md) |
+| **Contact Center** | [Overview](zcc.md) | [Overview](zcc.md) |
+| **API guides** | [Node.js](node.md) | [Python](python.md) |
 
 ## Example Files
 
 - **meetings.md** - Comprehensive guide with Node.js and Python examples
 - **webinars.md** - Webinars overview (uses same API as Meetings)
 - **videosdk.md** - Video SDK overview (uses same API with session events)
+- **zcc.md** - Zoom Contact Center overview (same API; `channelId` speaker attribution)
+- **node.md** / **python.md** - Language guides: webhook validation, connection options, chat, reconnection, scaling, logging
 
 ## Documentation
 

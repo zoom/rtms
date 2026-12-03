@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as http from 'http';
 import * as https from 'https';
-import { createHmac } from 'crypto';
+import { createHash, createHmac, timingSafeEqual } from 'crypto';
 import { createRequire } from 'module';
 import { IncomingMessage, Server, ServerResponse } from 'http';
 
@@ -20,6 +20,8 @@ let webhookServer: Server | undefined;
  * Available log levels for the RTMS SDK
  */
 export enum LogLevel {
+  /** No logging at all (also silences the native core) */
+  OFF = -1,
   /** Error messages only */
   ERROR = 0,
   /** Error and warning messages */
@@ -43,15 +45,56 @@ export enum LogFormat {
 }
 
 /**
+ * A structured log record, as delivered to a custom {@link LoggerConfig.sink}.
+ */
+export interface LogRecord {
+  /** ISO-8601 UTC timestamp */
+  timestamp: string;
+  /** Numeric level (see {@link LogLevel}) */
+  level: LogLevel;
+  /** Lower-case level name: 'error' | 'warn' | 'info' | 'debug' | 'trace' */
+  levelName: 'error' | 'warn' | 'info' | 'debug' | 'trace';
+  /** Component that produced the record (e.g. 'client', 'webhook', 'events', 'core') */
+  component: string;
+  /** Log message */
+  message: string;
+  /** Optional structured details */
+  details?: any;
+  /** RTMS stream id, for records produced by the native core */
+  streamId?: string;
+  /** 'js' for wrapper records, 'native' for records from the C++ core */
+  source: 'js' | 'native';
+}
+
+/**
  * Configuration options for the logger
  */
 export interface LoggerConfig {
-  /** The minimum log level to display */
-  level: LogLevel;
+  /**
+   * The minimum log level to display (also applied to the native core).
+   * Level names ('off' | 'error' | 'warn' | 'info' | 'debug' | 'trace') are accepted too.
+   */
+  level: LogLevel | 'off' | 'error' | 'warn' | 'info' | 'debug' | 'trace';
   /** The format for log output */
   format: LogFormat;
   /** Whether logging is enabled */
   enabled: boolean;
+  /**
+   * Optional custom sink. When set, records are passed to this function instead
+   * of being written to the console, so they can be routed to pino, winston,
+   * OpenTelemetry, etc. Set to `null` to restore console output.
+   *
+   * @example
+   * ```typescript
+   * import pino from 'pino';
+   * const log = pino();
+   * rtms.configureLogger({
+   *   level: rtms.LogLevel.DEBUG,
+   *   sink: (r) => log[r.levelName]({ component: r.component, streamId: r.streamId, ...r.details }, r.message),
+   * });
+   * ```
+   */
+  sink?: ((record: LogRecord) => void) | null;
 }
 
 /**
@@ -62,17 +105,66 @@ export interface LoggerConfig {
  * programmatically using the configure function.
  * 
  * Environment variables:
- * - ZM_RTMS_LOG_LEVEL: Set log level (error, warn, info, debug, trace)
+ * - ZM_RTMS_LOG_LEVEL: Set log level (off, error, warn, info, debug, trace)
  * - ZM_RTMS_LOG_FORMAT: Set log format (progressive, json)
  * - ZM_RTMS_LOG_ENABLED: Enable/disable logging (true, false)
+ *
+ * The level also applies to the native C++ core (event subscriptions, SDK
+ * return codes, join/leave lifecycle), whose records are forwarded here.
  */
 namespace Logger {
+  /** Resolved configuration: the level is always numeric */
+  type ResolvedConfig = Omit<LoggerConfig, 'level'> & { level: LogLevel };
+
   // Default configuration
-  let config: LoggerConfig = {
+  let config: ResolvedConfig = {
     level: LogLevel.INFO,
     format: LogFormat.PROGRESSIVE,
-    enabled: true
+    enabled: true,
+    sink: null
   };
+
+  const LEVEL_NAMES = ['ERROR', 'WARN', 'INFO', 'DEBUG', 'TRACE'];
+
+  const LEVEL_BY_NAME: Record<string, LogLevel> = {
+    off: LogLevel.OFF, none: LogLevel.OFF, error: LogLevel.ERROR, warn: LogLevel.WARN,
+    warning: LogLevel.WARN, info: LogLevel.INFO, debug: LogLevel.DEBUG, trace: LogLevel.TRACE,
+  };
+
+  /**
+   * Accept LogLevel values and level names ('debug', ...), like Python's
+   * configure_logger.
+   */
+  export function parseLevel(value: unknown): LogLevel {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return Math.max(LogLevel.OFF, Math.min(LogLevel.TRACE, Math.trunc(value))) as LogLevel;
+    }
+    if (typeof value === 'string') {
+      return LEVEL_BY_NAME[value.toLowerCase()] ?? LogLevel.INFO;
+    }
+    return LogLevel.INFO;
+  }
+
+  /** Effective level for the native core (-1 = off) */
+  export function effectiveLevel(): number {
+    return config.enabled ? config.level : LogLevel.OFF;
+  }
+
+  /** Push the current level to the native core so both layers filter alike */
+  function syncNativeLevel(): void {
+    try {
+      if (typeof nativeRtms?._setLogLevel === 'function') {
+        nativeRtms._setLogLevel(effectiveLevel());
+      }
+    } catch {
+      // Older native module without log plumbing: ignore
+    }
+  }
+
+  /** Whether a record at this level would be emitted */
+  export function isEnabled(level: LogLevel): boolean {
+    return config.enabled && level !== LogLevel.OFF && config.level >= level;
+  }
   
   /**
    * Initialize logger from environment variables
@@ -84,13 +176,7 @@ namespace Logger {
     const envEnabled = process.env.ZM_RTMS_LOG_ENABLED;
     
     if (envLevel) {
-      switch (envLevel.toLowerCase()) {
-        case 'error': config.level = LogLevel.ERROR; break;
-        case 'warn': config.level = LogLevel.WARN; break;
-        case 'info': config.level = LogLevel.INFO; break;
-        case 'debug': config.level = LogLevel.DEBUG; break;
-        case 'trace': config.level = LogLevel.TRACE; break;
-      }
+      config.level = parseLevel(envLevel);
     }
     
     if (envFormat) {
@@ -103,6 +189,7 @@ namespace Logger {
     if (envEnabled) {
       config.enabled = envEnabled.toLowerCase() !== 'false';
     }
+    syncNativeLevel();
   }
   
   /**
@@ -111,15 +198,51 @@ namespace Logger {
    * @param options Configuration options to apply
    */
   export function configure(options: Partial<LoggerConfig>): void {
-    config = { ...config, ...options };
+    const { level, ...rest } = options;
+    config = { ...config, ...rest };
+    if (level !== undefined) config.level = parseLevel(level);
+    syncNativeLevel();
+  }
+
+  /**
+   * Emit a record (shared by the JS helpers below and native core records)
+   */
+  export function emit(level: LogLevel, component: string, message: string, details?: any,
+                       extra?: { timestamp?: string; streamId?: string; source?: 'js' | 'native' }): void {
+    if (!isEnabled(level)) return;
+    const timestamp = extra?.timestamp ?? new Date().toISOString();
+    const sink = config.sink;
+    if (sink) {
+      try {
+        sink({
+          timestamp,
+          level,
+          levelName: LEVEL_NAMES[level].toLowerCase() as LogRecord['levelName'],
+          component,
+          message,
+          details: details || undefined,
+          streamId: extra?.streamId || undefined,
+          source: extra?.source ?? 'js'
+        });
+      } catch {
+        // A failing custom sink must never break the SDK
+      }
+      return;
+    }
+    const line = formatLog(level, component, message, details, timestamp, extra?.streamId);
+    switch (level) {
+      case LogLevel.ERROR: console.error(line); break;
+      case LogLevel.WARN: console.warn(line); break;
+      default: console.log(line); break;
+    }
   }
   
   /**
    * Format and return log message string
    */
-  function formatLog(level: LogLevel, component: string, message: string, details?: any): string {
-    const timestamp = new Date().toISOString();
-    const levelNames = ['ERROR', 'WARN', 'INFO', 'DEBUG', 'TRACE'];
+  function formatLog(level: LogLevel, component: string, message: string, details?: any,
+                     timestamp: string = new Date().toISOString(), streamId?: string): string {
+    const levelNames = LEVEL_NAMES;
     
     if (config.format === LogFormat.JSON) {
       return JSON.stringify({
@@ -127,80 +250,94 @@ namespace Logger {
         level: levelNames[level].toLowerCase(),
         component,
         message,
+        stream_id: streamId || undefined,
         details: details || undefined
       });
     } else {
-      // Progressive format
+      // Progressive format. Control characters from untrusted values (e.g.
+      // webhook event names) are escaped so they cannot forge log lines.
       const paddedComponent = component.padEnd(8);
       const paddedLevel = levelNames[level].padEnd(5);
-      
-      return `${paddedComponent} | ${timestamp} | ${paddedLevel} | ${message}`;
+      const safeMessage = escapeControlChars(message);
+      const prefix = streamId ? `[${streamId}] ` : '';
+
+      return `${paddedComponent} | ${timestamp} | ${paddedLevel} | ${prefix}${safeMessage}`;
     }
   }
   
-  /**
-   * Log an error message
-   * 
-   * @param component The component generating the log
-   * @param message The log message
-   * @param details Optional details object
-   */
+  /** Log an error message */
   export function error(component: string, message: string, details?: any): void {
-    if (!config.enabled || config.level < LogLevel.ERROR) return;
-    console.error(formatLog(LogLevel.ERROR, component, message, details));
+    emit(LogLevel.ERROR, component, message, details);
   }
-  
-  /**
-   * Log a warning message
-   * 
-   * @param component The component generating the log
-   * @param message The log message
-   * @param details Optional details object
-   */
+
+  /** Log a warning message */
   export function warn(component: string, message: string, details?: any): void {
-    if (!config.enabled || config.level < LogLevel.WARN) return;
-    console.warn(formatLog(LogLevel.WARN, component, message, details));
+    emit(LogLevel.WARN, component, message, details);
   }
-  
-  /**
-   * Log an informational message
-   * 
-   * @param component The component generating the log
-   * @param message The log message
-   * @param details Optional details object
-   */
+
+  /** Log an informational message */
   export function info(component: string, message: string, details?: any): void {
-    if (!config.enabled || config.level < LogLevel.INFO) return;
-    console.log(formatLog(LogLevel.INFO, component, message, details));
+    emit(LogLevel.INFO, component, message, details);
   }
-  
-  /**
-   * Log a debug message
-   * 
-   * @param component The component generating the log
-   * @param message The log message
-   * @param details Optional details object
-   */
+
+  /** Log a debug message */
   export function debug(component: string, message: string, details?: any): void {
-    if (!config.enabled || config.level < LogLevel.DEBUG) return;
-    console.log(formatLog(LogLevel.DEBUG, component, message, details));
+    emit(LogLevel.DEBUG, component, message, details);
   }
-  
-  /**
-   * Log a trace message
-   * 
-   * @param component The component generating the log
-   * @param message The log message
-   * @param details Optional details object
-   */
+
+  /** Log a trace message */
   export function trace(component: string, message: string, details?: any): void {
-    if (!config.enabled || config.level < LogLevel.TRACE) return;
-    console.log(formatLog(LogLevel.TRACE, component, message, details));
+    emit(LogLevel.TRACE, component, message, details);
   }
 }
 
-// Initialize logger from environment variables
+/**
+ * Escape ASCII control characters so untrusted input cannot
+ * inject newlines or terminal escapes into progressive-format logs.
+ * @private
+ */
+function escapeControlChars(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f]/g, (c) => {
+    if (c === '\n') return '\\n';
+    if (c === '\r') return '\\r';
+    if (c === '\t') return '\\t';
+    return '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0');
+  });
+}
+
+/**
+ * Forward records buffered by the native C++ core to the JS Logger.
+ * Called after every poll(), after key API calls and on a background timer.
+ * @private
+ */
+function drainNativeLogs(): void {
+  if (typeof nativeRtms?._drainLogs !== 'function') return;
+  let records: Array<{ timestamp: number; level: number; component: string; message: string; streamId: string }>;
+  try {
+    records = nativeRtms._drainLogs();
+  } catch {
+    return;
+  }
+  for (const r of records) {
+    Logger.emit(r.level as LogLevel, r.component, r.message, undefined, {
+      timestamp: new Date(r.timestamp).toISOString(),
+      streamId: r.streamId,
+      source: 'native'
+    });
+  }
+}
+
+// Route native core logs through the JS Logger (instead of stderr) and pick up
+// configuration from environment variables.
+try {
+  if (typeof nativeRtms?._attachLogQueue === 'function') nativeRtms._attachLogQueue();
+} catch {
+  // Older native module: core logs stay on stderr
+}
 Logger.init();
+// Background drain for records produced outside poll() (unref'd: never keeps
+// the process alive on its own).
+setInterval(drainNativeLogs, 250).unref();
 
 
 /**
@@ -252,8 +389,11 @@ function exposeNumberConstants(nativeModule: any): Record<string, number> {
     'EVENT_UNDEFINED', 'EVENT_FIRST_PACKET_TIMESTAMP', 'EVENT_ACTIVE_SPEAKER_CHANGE',
     'EVENT_PARTICIPANT_JOIN', 'EVENT_PARTICIPANT_LEAVE',
     'EVENT_SHARING_START', 'EVENT_SHARING_STOP', 'EVENT_MEDIA_CONNECTION_INTERRUPTED',
+    'EVENT_PARTICIPANT_VIDEO_ON', 'EVENT_PARTICIPANT_VIDEO_OFF',
     'EVENT_CONSUMER_ANSWERED', 'EVENT_CONSUMER_END',
     'EVENT_USER_ANSWERED', 'EVENT_USER_END', 'EVENT_USER_HOLD', 'EVENT_USER_UNHOLD',
+    'EVENT_CHAT_GROUP_CREATE', 'EVENT_CHAT_GROUP_DELETE', 'EVENT_CHAT_GROUP_MEMBERS_ADD',
+    'EVENT_CHAT_GROUP_MEMBERS_DELETE', 'EVENT_CHAT_GROUP_MEMBER_STATUS_UPDATE',
     // SDK status codes
     'RTMS_SDK_OK', 'RTMS_SDK_FAILURE', 'RTMS_SDK_TIMEOUT',
     'RTMS_SDK_NOT_EXIST', 'RTMS_SDK_WRONG_TYPE', 'RTMS_SDK_INVALID_STATUS', 'RTMS_SDK_INVALID_ARGS',
@@ -334,11 +474,53 @@ function findCACertificate(specifiedPath?: string): string {
  * @returns true if initialization succeeded
  * @throws Error if initialization failed
  */
+// Signalling protocol V2 (used by SRT and protobuf) identifies events by
+// event_code instead of event_type. Meeting event codes with an event_type
+// equivalent; other codes have no typed handler.
+const EVENT_TYPE_FOR_CODE: Record<number, number> = {
+  1: 1,       // FIRST_PACKET_TIMESTAMP
+  2: 7,       // MEDIA_CONNECTION_INTERRUPTED
+  1000: 2,    // ACTIVE_SPEAKER_CHANGE
+  1001: 3,    // PARTICIPANT_JOIN
+  1002: 4,    // PARTICIPANT_LEAVE
+  1003: 5,    // SHARING_START
+  1004: 6,    // SHARING_STOP
+  1005: 8,    // PARTICIPANT_VIDEO_ON
+  1006: 9,    // PARTICIPANT_VIDEO_OFF
+};
+
+// event_code is authoritative when present: with protobuf the SDK also fills
+// event_type, with the same (V2) number.
+function eventTypeOf(data: any): number | undefined {
+  if (typeof data?.event_code === 'number') return EVENT_TYPE_FOR_CODE[data.event_code];
+  if (typeof data?.event_type === 'number') return data.event_type;
+  return undefined;
+}
+
+// On Linux, the RTMS SDK's OpenSSL calls bind to the OpenSSL that Node.js
+// provides. With OpenSSL older than 3.5 (Node.js before 22.20.0 / 24.5.0, or a
+// Node.js linked to an older system OpenSSL) the SDK crashes the process while
+// initializing, so refuse with an error instead.
+const MIN_LINUX_OPENSSL = { major: 3, minor: 5 };
+
+function checkLinuxOpenSSL(): void {
+  if (process.platform !== 'linux') return;
+  const version = process.versions.openssl ?? '';
+  const match = /^(\d+)\.(\d+)/.exec(version);
+  if (!match) return;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (major > MIN_LINUX_OPENSSL.major || (major === MIN_LINUX_OPENSSL.major && minor >= MIN_LINUX_OPENSSL.minor)) return;
+  throw new Error(`The RTMS SDK on Linux requires Node.js 22.20.0+ or 24.5.0+ (OpenSSL ` +
+    `${MIN_LINUX_OPENSSL.major}.${MIN_LINUX_OPENSSL.minor} or newer); Node.js ${process.version} uses OpenSSL ${version}`);
+}
+
 function ensureInitialized(caPath?: string, isVerifyCert?: number, agent?: string): boolean {
   if (isInitialized) {
     Logger.debug('rtms', 'SDK already initialized');
     return true;
   }
+  checkLinuxOpenSSL();
   
   const certPath = findCACertificate(caPath);
   
@@ -404,17 +586,217 @@ function isRawWebhookCallback(callback: WebhookCallbackUnion): callback is RawWe
 }
 
 /**
+ * Options for {@link createWebhookHandler} and {@link onWebhookEvent}
+ */
+export interface WebhookHandlerOptions {
+  /**
+   * Webhook **Secret Token** of your Zoom app (Marketplace → your app → Features →
+   * Access → Secret Token). Defaults to the `ZM_RTMS_WEBHOOK_SECRET` environment
+   * variable. This is NOT the OAuth client secret (`ZM_RTMS_SECRET`).
+   */
+  secret?: string;
+  /**
+   * Verify the `x-zm-signature` header before invoking the callback (responds
+   * 401 on failure). Defaults to `true` when a secret is available. Without a
+   * secret, requests are not verified and a warning is logged.
+   */
+  verify?: boolean;
+  /** Maximum accepted request body in bytes (default 1 MiB). Larger bodies get 413. */
+  maxBodySize?: number;
+  /**
+   * Reject signatures whose `x-zm-request-timestamp` is further than this many
+   * seconds from now (replay protection). Default 300. `0` disables the check.
+   */
+  toleranceSeconds?: number;
+}
+
+/**
+ * Options for {@link verifyWebhookSignature}
+ */
+export interface VerifyWebhookSignatureOptions {
+  /** Max allowed |now - timestamp| in seconds (default 300, `0` disables) */
+  toleranceSeconds?: number;
+}
+
+const DEFAULT_WEBHOOK_MAX_BODY = 1024 * 1024;
+const DEFAULT_SIGNATURE_TOLERANCE_S = 300;
+/** Allowed plainToken characters. Excluding ':' prevents signature forgery via the validation endpoint. */
+const PLAIN_TOKEN_PATTERN = /^[A-Za-z0-9._~-]{8,128}$/;
+
+/** @private */
+function resolveWebhookSecret(secret?: string): string | undefined {
+  return secret || process.env['ZM_RTMS_WEBHOOK_SECRET'] || undefined;
+}
+
+/** @private */
+function webhookBodyToString(body: string | Buffer | object): string {
+  if (typeof body === 'string') return body;
+  if (Buffer.isBuffer(body)) return body.toString('utf8');
+  // Parsed object: re-serialize as compact JSON.
+  return JSON.stringify(body);
+}
+
+/**
+ * Keep only a short prefix of an HMAC for logs: enough to compare by eye, but
+ * a logged full signature would be a valid signature for an attacker-chosen
+ * body.
+ * @private
+ */
+function redactSignature(sig?: string): string | undefined {
+  return sig ? `${sig.slice(0, 3 + 12)}…` : sig;
+}
+
+/** @private */
+function secretFingerprint(secret: string): string {
+  return createHash('sha256').update(secret).digest('hex').slice(0, 8);
+}
+
+interface SignatureCheck {
+  valid: boolean;
+  reason?: 'missing-headers' | 'stale-timestamp' | 'mismatch';
+  expected?: string;
+  skewSeconds?: number;
+  bodyLength: number;
+}
+
+/** @private */
+function checkWebhookSignature(bodyText: string, timestamp: string | undefined, signature: string | undefined,
+                               secret: string, toleranceSeconds: number): SignatureCheck {
+  if (!timestamp || !signature) {
+    return { valid: false, reason: 'missing-headers', bodyLength: bodyText.length };
+  }
+  let skewSeconds: number | undefined;
+  const ts = Number(timestamp);
+  if (toleranceSeconds > 0) {
+    // x-zm-request-timestamp is in seconds; tolerate milliseconds as well.
+    const tsSeconds = Number.isFinite(ts) ? (ts > 1e12 ? ts / 1000 : ts) : NaN;
+    skewSeconds = Number.isFinite(tsSeconds) ? Math.round(Date.now() / 1000 - tsSeconds) : undefined;
+    if (skewSeconds === undefined || Math.abs(skewSeconds) > toleranceSeconds) {
+      return { valid: false, reason: 'stale-timestamp', skewSeconds, bodyLength: bodyText.length };
+    }
+  }
+  const expected = 'v0=' + createHmac('sha256', secret).update(`v0:${timestamp}:${bodyText}`).digest('hex');
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(signature, 'utf8');
+  const valid = a.length === b.length && timingSafeEqual(a, b);   // length check first: timingSafeEqual throws on mismatch
+  return { valid, reason: valid ? undefined : 'mismatch', expected, skewSeconds, bodyLength: bodyText.length };
+}
+
+/** @private */
+function logSignatureFailure(check: SignatureCheck, bodyText: string, timestamp: string | undefined,
+                             signature: string | undefined, secret: string): void {
+  if ((process.env['ZM_RTMS_DEBUG_SIGNATURES'] || '').toLowerCase() === 'true') {
+    Logger.warn('webhook', `Webhook signature verification failed (${check.reason})`, {
+      reason: check.reason,
+      received: redactSignature(signature),
+      computedPrefix: redactSignature(check.expected),
+      prefixesMatch: !!signature && !!check.expected && signature.slice(0, 15) === check.expected.slice(0, 15),
+      timestamp,
+      now: Math.floor(Date.now() / 1000),
+      skewSeconds: check.skewSeconds,
+      bodyLength: check.bodyLength,
+      bodyHead: bodyText.slice(0, 100),
+      bodyTail: bodyText.length > 100 ? bodyText.slice(-100) : undefined,
+      secretLength: secret.length,
+      secretSha256Prefix: secretFingerprint(secret)
+    });
+  } else {
+    Logger.warn('webhook', `Webhook signature verification failed (${check.reason}); set ZM_RTMS_DEBUG_SIGNATURES=true for details`);
+  }
+}
+
+/**
+ * Verify a Zoom webhook request signature (`x-zm-signature`).
+ *
+ * Pass the raw request body (string or Buffer) whenever possible; a parsed
+ * object is re-serialized with `JSON.stringify`.
+ *
+ * @param body Raw request body (preferred) or the parsed payload
+ * @param timestamp Value of the `x-zm-request-timestamp` header
+ * @param signature Value of the `x-zm-signature` header
+ * @param secret Webhook Secret Token (defaults to `ZM_RTMS_WEBHOOK_SECRET`)
+ * @param options Replay window settings
+ * @returns true when the signature is valid (and the timestamp is fresh)
+ * @throws Error if no secret is available
+ *
+ * @example
+ * ```typescript
+ * app.post('/zoom', express.raw({ type: 'application/json' }), (req, res) => {
+ *   if (!rtms.verifyWebhookSignature(req.body, req.get('x-zm-request-timestamp'), req.get('x-zm-signature'))) {
+ *     return res.sendStatus(401);
+ *   }
+ *   // ...
+ * });
+ * ```
+ *
+ * @category Common Functions
+ */
+export function verifyWebhookSignature(body: string | Buffer | object, timestamp: string | undefined,
+                                       signature: string | undefined, secret?: string,
+                                       options: VerifyWebhookSignatureOptions = {}): boolean {
+  const key = resolveWebhookSecret(secret);
+  if (!key) {
+    throw new Error('Webhook secret is required: pass the Secret Token or set ZM_RTMS_WEBHOOK_SECRET');
+  }
+  const bodyText = webhookBodyToString(body);
+  const check = checkWebhookSignature(bodyText, timestamp, signature, key,
+    options.toleranceSeconds ?? DEFAULT_SIGNATURE_TOLERANCE_S);
+  if (!check.valid && (process.env['ZM_RTMS_DEBUG_SIGNATURES'] || '').toLowerCase() === 'true') {
+    logSignatureFailure(check, bodyText, timestamp, signature, key);
+  }
+  return check.valid;
+}
+
+/**
+ * Build the response body for Zoom's `endpoint.url_validation` challenge.
+ *
+ * Only call this for requests whose signature you have verified.
+ *
+ * @param plainToken `payload.plainToken` from the validation event
+ * @param secret Webhook Secret Token (defaults to `ZM_RTMS_WEBHOOK_SECRET`)
+ * @returns `{ plainToken, encryptedToken }` to send back with status 200
+ * @throws Error if the secret is missing or the token is malformed
+ *
+ * @category Common Functions
+ */
+export function webhookValidationResponse(plainToken: string, secret?: string): { plainToken: string; encryptedToken: string } {
+  const key = resolveWebhookSecret(secret);
+  if (!key) {
+    throw new Error('Webhook secret is required: pass the Secret Token or set ZM_RTMS_WEBHOOK_SECRET');
+  }
+  if (typeof plainToken !== 'string' || !PLAIN_TOKEN_PATTERN.test(plainToken)) {
+    throw new Error('Invalid plainToken');
+  }
+  return { plainToken, encryptedToken: createHmac('sha256', key).update(plainToken).digest('hex') };
+}
+
+/** @private */
+function requestPathname(url: string | undefined): string {
+  if (!url) return '';
+  const q = url.indexOf('?');
+  return q >= 0 ? url.slice(0, q) : url;
+}
+
+/**
  * Creates a request handler for webhook events that can be mounted on existing HTTP servers
  *
  * This function returns a Node.js request handler compatible with Express, Fastify,
  * and other HTTP frameworks. It allows you to integrate Zoom webhook handling with
  * your existing application routes on a shared port.
  *
- * The handler validates that requests are POST requests to the specified path,
- * parses JSON payloads, and invokes your callback with the webhook data.
+ * The handler accepts POST requests to the specified path, parses JSON
+ * payloads, and invokes your callback with the webhook data. GET/HEAD on the
+ * path return `200 {"status":"ok"}` for load-balancer and Kubernetes health
+ * checks.
+ *
+ * When a webhook secret is configured (`options.secret` or
+ * `ZM_RTMS_WEBHOOK_SECRET`), the handler also verifies `x-zm-signature`
+ * (401 on failure) and answers Zoom's `endpoint.url_validation` challenge
+ * automatically.
  *
  * @param callback Function to call when webhook events are received
  * @param path The URL path to listen on (e.g., '/zoom/webhook')
+ * @param options Signature verification and request limits
  * @returns A request handler function compatible with http.Server
  *
  * @example
@@ -432,7 +814,8 @@ function isRawWebhookCallback(callback: WebhookCallbackUnion): callback is RawWe
  *   (payload) => {
  *     console.log(`Received: ${payload.event}`);
  *   },
- *   '/zoom/webhook'
+ *   '/zoom/webhook',
+ *   { secret: process.env.ZM_RTMS_WEBHOOK_SECRET }
  * );
  *
  * // Use the handler directly with Express
@@ -444,84 +827,187 @@ function isRawWebhookCallback(callback: WebhookCallbackUnion): callback is RawWe
  *
  * @category Common Functions
  */
-export function createWebhookHandler(callback: WebhookCallbackUnion, path: string) {
+export function createWebhookHandler(callback: WebhookCallbackUnion, path: string, options: WebhookHandlerOptions = {}) {
+  const secret = resolveWebhookSecret(options.secret);
+  const verify = options.verify ?? !!secret;
+  const maxBodySize = options.maxBodySize ?? DEFAULT_WEBHOOK_MAX_BODY;
+  const toleranceSeconds = options.toleranceSeconds ?? DEFAULT_SIGNATURE_TOLERANCE_S;
+
+  if (verify && !secret) {
+    throw new Error('Webhook signature verification requires a secret: pass options.secret or set ZM_RTMS_WEBHOOK_SECRET');
+  }
+  if (!verify) {
+    Logger.warn('webhook', 'Webhook signature verification is DISABLED: anyone who can reach this endpoint can send ' +
+      'forged events. Set ZM_RTMS_WEBHOOK_SECRET to your Zoom app Secret Token.');
+  }
+
   return (req: IncomingMessage, res: ServerResponse) => {
     const headers = { 'Content-Type': 'application/json' };
+    const pathMatches = requestPathname(req.url) === path || requestPathname((req as any).originalUrl) === path;
 
-    if (req.method !== 'POST' || req.url !== path) {
+    if (!pathMatches) {
       Logger.debug('webhook', `Rejected request: ${req.method} ${req.url} (expected: POST ${path})`);
       res.writeHead(404, headers);
       res.end(JSON.stringify({ error: 'Not Found' }));
       return;
     }
 
+    // Health checks (ALB, Kubernetes, GCP) probe the webhook path with GET/HEAD
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      res.writeHead(200, headers);
+      res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ status: 'ok' }));
+      return;
+    }
+
+    if (req.method !== 'POST') {
+      res.writeHead(405, { ...headers, Allow: 'GET, HEAD, POST' });
+      res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+      return;
+    }
+
     const processPayload = (body: string) => {
+      let payload: any;
       try {
         Logger.debug('webhook', `Received webhook request: ${req.url}`);
-        const payload = JSON.parse(body);
-
-        // Validate required webhook fields
-        if (!payload.event || typeof payload.event !== 'string') {
-          Logger.warn('webhook', 'Received webhook payload missing required "event" field');
-          res.writeHead(400, headers);
-          res.end(JSON.stringify({ error: 'Invalid webhook payload: missing required "event" field' }));
-          return;
-        }
-
-        // Log the webhook event
-        Logger.info('webhook', `Received event: ${payload.event || 'unknown'}`, {
-          eventType: payload.event,
-          payloadSize: body.length
-        });
-
-        // Check if this is a raw webhook callback
-        const isRawCallback = isRawWebhookCallback(callback);
-
-        if (isRawCallback) {
-          // For raw callbacks, pass req and res objects
-          process.nextTick(() => {
-            try {
-              (callback as RawWebhookCallback)(payload, req, res);
-            } catch (err) {
-              Logger.error('webhook', `Error in webhook callback: ${err instanceof Error ? err.message : 'Unknown error'}`);
-              // Send error response if not already sent
-              if (!res.headersSent) {
-                res.writeHead(500, headers);
-                res.end(JSON.stringify({ error: 'Internal Server Error' }));
-              }
-            }
-          });
-        } else {
-          // For basic callbacks, only pass payload and auto-respond
-          process.nextTick(() => {
-            try {
-              (callback as WebhookCallback)(payload);
-            } catch (err) {
-              Logger.error('webhook', `Error in webhook callback: ${err instanceof Error ? err.message : 'Unknown error'}`);
-            }
-          });
-
-          res.writeHead(200, headers);
-          res.end(JSON.stringify({ status: 'ok' }));
-        }
+        payload = JSON.parse(body);
       } catch (e) {
         Logger.error('webhook', `Error parsing webhook JSON: ${e instanceof Error ? e.message : 'Unknown error'}`);
         res.writeHead(400, headers);
         res.end(JSON.stringify({ error: 'Invalid JSON received' }));
+        return;
+      }
+
+      if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+        res.writeHead(400, headers);
+        res.end(JSON.stringify({ error: 'Invalid webhook payload: expected a JSON object' }));
+        return;
+      }
+
+      // Validate required webhook fields
+      if (!payload.event || typeof payload.event !== 'string') {
+        Logger.warn('webhook', 'Received webhook payload missing required "event" field');
+        res.writeHead(400, headers);
+        res.end(JSON.stringify({ error: 'Invalid webhook payload: missing required "event" field' }));
+        return;
+      }
+
+      if (verify && secret) {
+        const timestamp = req.headers['x-zm-request-timestamp'] as string | undefined;
+        const signature = req.headers['x-zm-signature'] as string | undefined;
+        const check = checkWebhookSignature(body, timestamp, signature, secret, toleranceSeconds);
+        if (!check.valid) {
+          logSignatureFailure(check, body, timestamp, signature, secret);
+          res.writeHead(401, headers);
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
+      }
+
+      // Answer Zoom's URL validation challenge, but only for verified requests:
+      // hashing an unverified plainToken with the secret is a signing oracle.
+      // With verify disabled the event reaches the callback.
+      if (payload.event === 'endpoint.url_validation' && verify && secret) {
+        try {
+          const response = webhookValidationResponse(payload.payload?.plainToken, secret);
+          Logger.info('webhook', 'Answered endpoint.url_validation challenge');
+          res.writeHead(200, headers);
+          res.end(JSON.stringify(response));
+        } catch (e) {
+          Logger.warn('webhook', `Rejected endpoint.url_validation: ${e instanceof Error ? e.message : 'invalid request'}`);
+          res.writeHead(400, headers);
+          res.end(JSON.stringify({ error: 'Invalid validation request' }));
+        }
+        return;
+      }
+
+      // Log the webhook event
+      Logger.info('webhook', `Received event: ${payload.event || 'unknown'}`, {
+        eventType: payload.event,
+        payloadSize: body.length
+      });
+
+      // Check if this is a raw webhook callback
+      const isRawCallback = isRawWebhookCallback(callback);
+
+      if (isRawCallback) {
+        // For raw callbacks, pass req and res objects
+        process.nextTick(() => {
+          try {
+            (callback as RawWebhookCallback)(payload, req, res);
+          } catch (err) {
+            Logger.error('webhook', `Error in webhook callback: ${err instanceof Error ? err.message : 'Unknown error'}`);
+            // Send error response if not already sent
+            if (!res.headersSent) {
+              res.writeHead(500, headers);
+              res.end(JSON.stringify({ error: 'Internal Server Error' }));
+            }
+          }
+        });
+      } else {
+        // For basic callbacks, only pass payload and auto-respond
+        process.nextTick(() => {
+          try {
+            (callback as WebhookCallback)(payload);
+          } catch (err) {
+            Logger.error('webhook', `Error in webhook callback: ${err instanceof Error ? err.message : 'Unknown error'}`);
+          }
+        });
+
+        res.writeHead(200, headers);
+        res.end(JSON.stringify({ status: 'ok' }));
       }
     };
 
-    // Check if body was already parsed by middleware (e.g., express.json())
-    if ((req as any).body !== undefined) {
-      const body = typeof (req as any).body === 'string'
-        ? (req as any).body
-        : JSON.stringify((req as any).body);
-      processPayload(body);
-    } else {
-      let body = '';
-      req.on('data', chunk => body += chunk.toString());
-      req.on('end', () => processPayload(body));
+    // Body already read by middleware (express.json(), express.raw(), ...).
+    // Prefer the raw bytes when a verify hook captured them: HMAC must be
+    // computed over exactly what Zoom sent.
+    const anyReq = req as any;
+    if (anyReq.rawBody !== undefined || anyReq.body !== undefined) {
+      const source = anyReq.rawBody !== undefined ? anyReq.rawBody : anyReq.body;
+      processPayload(webhookBodyToString(source));
+      return;
     }
+
+    // Read the body ourselves as Buffers (multi-byte UTF-8 characters can be
+    // split across chunks) with a size cap.
+    const chunks: Buffer[] = [];
+    const DRAIN_CAP = 64 * 1024;   // same as the Python server's _discard_body
+    let received = 0;
+    let drained = 0;
+    let aborted = false;
+    // Reply 413 but keep reading (and discarding) a bounded amount: closing
+    // with unread request bytes makes the kernel send a reset and the client
+    // never sees the status code.
+    const reject413 = () => {
+      aborted = true;
+      chunks.length = 0;
+      Logger.warn('webhook', `Rejected webhook body larger than ${maxBodySize} bytes`);
+      res.writeHead(413, { ...headers, Connection: 'close' });
+      res.end(JSON.stringify({ error: 'Payload Too Large' }));
+      const timer = setTimeout(() => req.destroy(), 1000);
+      timer.unref();
+      req.once('end', () => clearTimeout(timer));
+      req.once('close', () => clearTimeout(timer));
+    };
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > maxBodySize) reject413();
+    req.on('data', (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (aborted) {
+        drained += buf.length;
+        if (drained > DRAIN_CAP) req.destroy();
+        return;
+      }
+      received += buf.length;
+      if (received > maxBodySize) {
+        reject413();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (!aborted) processPayload(Buffer.concat(chunks).toString('utf8'));
+    });
   };
 }
 
@@ -536,11 +1022,15 @@ export function createWebhookHandler(callback: WebhookCallbackUnion, path: strin
  * - ZM_RTMS_CERT: Path to SSL certificate file
  * - ZM_RTMS_KEY: Path to SSL certificate key file
  * - ZM_RTMS_CA_WEBHOOK: (Optional) Path to CA certificate for client verification
+ *
+ * Set ZM_RTMS_WEBHOOK_SECRET (your Zoom app's Secret Token) to verify
+ * `x-zm-signature` on every request and answer `endpoint.url_validation`.
  * 
  * @param callback Function to call when webhook events are received
+ * @param options Signature verification and request limits (see {@link WebhookHandlerOptions})
  * 
  */
-export function onWebhookEvent(callback: WebhookCallback | RawWebhookCallback): void {
+export function onWebhookEvent(callback: WebhookCallback | RawWebhookCallback, options: WebhookHandlerOptions = {}): void {
   if (webhookServer?.listening) {
     Logger.warn('webhook', 'Webhook server is already running');
     return;
@@ -569,7 +1059,7 @@ export function onWebhookEvent(callback: WebhookCallback | RawWebhookCallback): 
   const useSecureServer = hasCert && hasKey;
   
   // Create the request handler (works with both WebhookCallback and RawWebhookCallback)
-  const requestHandler = createWebhookHandler(callback as WebhookCallbackUnion, path);
+  const requestHandler = createWebhookHandler(callback as WebhookCallbackUnion, path, options);
   
   if (useSecureServer) {
     // Set up HTTPS server with the provided certificates
@@ -857,9 +1347,70 @@ function setParameters<T>(
  * to multiple meetings simultaneously.
  * 
  */
+/**
+ * Options for the {@link Client} constructor
+ */
+export interface ClientOptions {
+  /**
+   * Interval in milliseconds between native poll() calls once joined.
+   * Defaults to 10ms. `0` polls on every event-loop tick.
+   */
+  pollInterval?: number;
+}
+
+/** Default poll interval (ms). */
+const DEFAULT_POLL_INTERVAL_MS = 10;
+
+/**
+ * Hosts RTMS media servers are expected on. Used for a warn-only sanity check
+ * of `server_urls` (a forged webhook could otherwise point the SDK anywhere).
+ * @private
+ */
+const ZOOM_MEDIA_HOST_SUFFIXES = ['.zoom.us', '.zoomgov.com'];
+
+/**
+ * Validate join() identifiers: non-empty strings without control characters.
+ * @private
+ */
+function validateJoinIdentifier(name: string, value: unknown): void {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new TypeError(`${name} must be a non-empty string`);
+  }
+  if (value.length > 1024) {
+    throw new TypeError(`${name} is too long (${value.length} characters)`);
+  }
+  if (/[\u0000-\u001f\u007f]/.test(value)) {
+    throw new TypeError(`${name} contains control characters`);
+  }
+}
+
+/**
+ * Warn (do not fail) when server_urls does not look like a Zoom media server.
+ * Set ZM_RTMS_ALLOW_ANY_SERVER_URL=true to silence (proxies, test servers).
+ * @private
+ */
+function checkServerUrls(serverUrls: string): void {
+  if ((process.env['ZM_RTMS_ALLOW_ANY_SERVER_URL'] || '').toLowerCase() === 'true') return;
+  for (const raw of serverUrls.split(',').map((u) => u.trim()).filter(Boolean)) {
+    try {
+      const url = new URL(raw);
+      const host = url.hostname.toLowerCase();
+      const zoomHost = ZOOM_MEDIA_HOST_SUFFIXES.some((suffix) => host === suffix.slice(1) || host.endsWith(suffix));
+      if (url.protocol !== 'wss:' || !zoomHost) {
+        Logger.warn('client', `server_urls entry "${raw}" is not a wss:// Zoom media server (*.zoom.us / *.zoomgov.com). ` +
+          'Verify webhook signatures so forged events cannot redirect the SDK. Set ZM_RTMS_ALLOW_ANY_SERVER_URL=true to silence.');
+      }
+    } catch {
+      Logger.warn('client', `server_urls entry "${raw}" is not a valid URL`);
+    }
+  }
+}
+
 class Client extends nativeRtms.Client {
   private pollingInterval: NodeJS.Timeout | null = null;
-  private pollRate: number = 0;
+  private pollRate: number = DEFAULT_POLL_INTERVAL_MS;
+  private userLeaveCallback: ((reason: number) => void) | null = null;
+  private leaveHandlerRegistered: boolean = false;
   private participantEventCallback: ((event: 'join' | 'leave', timestamp: number, participants: Array<{ userId: number; userName?: string }>) => void) | null = null;
   private activeSpeakerEventCallback: ((timestamp: number, userId: number, userName: string) => void) | null = null;
   private sharingEventCallback: ((event: 'start' | 'stop', timestamp: number, userId?: number, userName?: string) => void) | null = null;
@@ -867,8 +1418,68 @@ class Client extends nativeRtms.Client {
   private mediaConnectionInterruptedCallback: ((timestamp: number) => void) | null = null;
   private eventHandlerRegistered: boolean = false;
 
-  constructor() {
+  /**
+   * @param options Optional client settings (e.g. `{ pollInterval: 10 }`)
+   */
+  constructor(options: ClientOptions = {}) {
     super();
+    if (options.pollInterval !== undefined) {
+      this.pollRate = Client.normalizePollInterval(options.pollInterval);
+    }
+  }
+
+  /** @private */
+  private static normalizePollInterval(value: unknown): number {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      throw new TypeError(`pollInterval must be a non-negative number of milliseconds (got ${String(value)})`);
+    }
+    return value;
+  }
+
+  /**
+   * Uninitialize the RTMS SDK. A later join() re-initializes it.
+   */
+  static uninitialize(): boolean {
+    const result = super.uninitialize();
+    isInitialized = false;
+    drainNativeLogs();
+    return result;
+  }
+
+  /**
+   * Route the SDK's leave notification through the wrapper so polling stops
+   * when the session ends server-side (meeting ended, stream stopped, ...),
+   * after the user's onLeave callback has run.
+   * @private
+   */
+  private ensureLeaveHandler(): void {
+    if (this.leaveHandlerRegistered) return;
+    this.leaveHandlerRegistered = true;
+    // Weak: the native layer holds this callback strongly, and a strong
+    // capture of `this` would keep a finished client alive.
+    const ref = new WeakRef(this);
+    super.onLeave((reason: number) => {
+      const self = ref.deref();
+      if (!self) return;
+      try {
+        if (self.userLeaveCallback) self.userLeaveCallback(reason);
+      } catch (err) {
+        Logger.error('client', `Error in onLeave callback: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        Logger.debug('client', `Session ended (reason ${reason}); stopping polling`);
+        self.stopPolling();
+      }
+    });
+  }
+
+  /**
+   * Register a callback for when the client leaves the session.
+   * Polling stops automatically after the callback returns.
+   */
+  onLeave(callback: (reason: number) => void): boolean {
+    this.userLeaveCallback = callback;
+    this.ensureLeaveHandler();
+    return true;
   }
 
   /**
@@ -888,7 +1499,8 @@ class Client extends nativeRtms.Client {
       // Parse and dispatch to typed callbacks
       try {
         const data = JSON.parse(eventData);
-        const eventType = data.event_type;
+        const eventType = eventTypeOf(data);
+        Logger.trace('events', `dispatch event_type=${eventType}`, { raw: eventData });
 
         switch (eventType) {
           case nativeRtms.EVENT_PARTICIPANT_JOIN:
@@ -946,6 +1558,10 @@ class Client extends nativeRtms.Client {
               this.mediaConnectionInterruptedCallback(data.timestamp || 0);
             }
             break;
+
+          default:
+            Logger.trace('events', `event_type=${eventType} has no typed handler (use onEventEx for raw events)`);
+            break;
         }
       } catch (e) {
         Logger.error('client', `Failed to parse event: ${e}`);
@@ -960,11 +1576,25 @@ class Client extends nativeRtms.Client {
    * It automatically handles initialization, signature generation,
    * and starts background polling for events.
    * 
-   * @param options Object containing join parameters
+   * Accepts either a JoinParams object or positional arguments:
+   * join(meetingUuid, rtmsStreamId, signature, serverUrls, timeout?).
+   *
+   * @param options Object containing join parameters (or the meeting UUID)
    * @returns true if the join operation succeeds
-
    */
-  join(options: JoinParams): boolean {
+  join(options: JoinParams): boolean;
+  join(meetingUuid: string, rtmsStreamId: string, signature: string, serverUrls: string, timeout?: number): boolean;
+  join(optionsOrUuid: JoinParams | string, rtmsStreamId?: string, signature?: string,
+       serverUrls?: string, timeout?: number): boolean {
+    const options: JoinParams = typeof optionsOrUuid === 'string'
+      ? {
+          meeting_uuid: optionsOrUuid,
+          rtms_stream_id: rtmsStreamId as string,
+          server_urls: serverUrls as string,
+          signature,
+          ...(timeout !== undefined ? { timeout } : {}),
+        }
+      : optionsOrUuid;
     let ret = false;
     const caPath = options.ca || process.env['ZM_RTMS_CA'];
     const isVerifyCert = options.is_verify_cert !== undefined ? options.is_verify_cert : 1;
@@ -982,26 +1612,32 @@ class Client extends nativeRtms.Client {
       client = process.env['ZM_RTMS_CLIENT'] || "",
       secret = process.env['ZM_RTMS_SECRET'] || "",
       timeout: providedTimeout = -1,
-      pollInterval = 0
+      pollInterval
     } = options;
 
     // Use meeting_uuid for Meeting SDK, webinar_uuid for Webinar,
     // session_id for Video SDK, engagement_id for ZCC
     const instance_id = meeting_uuid || webinar_uuid || session_id || engagement_id;
 
-    this.pollRate = pollInterval;
+    if (pollInterval !== undefined) {
+      this.pollRate = Client.normalizePollInterval(pollInterval);
+    }
 
     const sessionType = meeting_uuid ? 'meeting' : webinar_uuid ? 'webinar' : engagement_id ? 'engagement' : 'session';
     Logger.info('client', `Joining ${sessionType}: ${instance_id}`, {
       streamId: rtms_stream_id,
       serverUrls: server_urls,
       timeout: providedTimeout,
-      pollInterval
+      pollInterval: this.pollRate
     });
 
     if (!instance_id) {
       throw new Error('Either meeting_uuid, webinar_uuid, session_id, or engagement_id must be provided');
     }
+    validateJoinIdentifier('meeting_uuid/webinar_uuid/session_id/engagement_id', instance_id);
+    validateJoinIdentifier('rtms_stream_id', rtms_stream_id);
+    validateJoinIdentifier('server_urls', server_urls);
+    checkServerUrls(server_urls);
 
     const finalSignature = providedSignature || generateSignature({
       client,
@@ -1021,11 +1657,15 @@ class Client extends nativeRtms.Client {
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       Logger.error('client', `Error joining: ${errorMessage}`, { instance_id });
+      drainNativeLogs();
       throw error;
     }
+    drainNativeLogs();
 
-    if (ret)
+    if (ret) {
+      this.ensureLeaveHandler();
       this.startPolling();
+    }
 
 
     return ret;
@@ -1083,6 +1723,71 @@ class Client extends nativeRtms.Client {
     return super.setProxy(proxy_type, proxy_url);
   }
 
+  /**
+   * Select the media transport. Must be called before join().
+   *
+   * On platforms where `rtms.SdkFeatures.SRT` is 0, `TransportProtocol.SRT` throws
+   * "not supported by the RTMS SDK on this platform". SRT cannot be combined
+   * with setProxy().
+   */
+  setTransportProtocol(protocol: number): boolean {
+    Logger.debug('client', `Setting transport protocol: ${protocol}`);
+    try {
+      return super.setTransportProtocol(protocol);
+    } finally {
+      drainNativeLogs();
+    }
+  }
+
+  /**
+   * Select the SDK <-> server message format (`MessageFormat.JSON` default,
+   * or `MessageFormat.PROTOBUF`). Must be called before join().
+   */
+  setMessageFormat(format: number): boolean {
+    Logger.debug('client', `Setting message format: ${format}`);
+    try {
+      return super.setMessageFormat(format);
+    } finally {
+      drainNativeLogs();
+    }
+  }
+
+  /**
+   * Enable or disable application-layer encryption of media payloads
+   * (off by default). Transparent to the application. Must be called before join().
+   */
+  setApplicationLayerEncryption(enable: boolean): boolean {
+    Logger.debug('client', `Setting application-layer encryption: ${enable}`);
+    return super.setApplicationLayerEncryption(enable);
+  }
+
+  /**
+   * Register a callback for meeting chat messages.
+   *
+   * Returns false (and logs a warning) when the RTMS SDK on this platform does
+   * not deliver chat; the callback is stored but never fires.
+   */
+  onChatData(callback: (buffer: Buffer, size: number, timestamp: number, metadata: any) => void): boolean {
+    const supported = super.onChatData(callback);
+    drainNativeLogs();
+    return supported;
+  }
+
+  /** Event types the SDK accepted (diagnostics). */
+  getSubscribedEvents(): number[] {
+    return super.getSubscribedEvents();
+  }
+
+  /** Event types queued until join is confirmed (diagnostics). */
+  getPendingEvents(): number[] {
+    return super.getPendingEvents();
+  }
+
+  /** Event types the SDK rejected when queued subscriptions were flushed (diagnostics). */
+  getFailedSubscriptions(): number[] {
+    return super.getFailedSubscriptions();
+  }
+
   subscribeVideo(userId: number, subscribe: boolean): boolean {
     return super.subscribeVideo(userId, subscribe);
   }
@@ -1117,7 +1822,7 @@ class Client extends nativeRtms.Client {
 
     // Auto-subscribe to participant events
     try {
-      super.subscribeEvent([nativeRtms.EVENT_PARTICIPANT_JOIN, nativeRtms.EVENT_PARTICIPANT_LEAVE]);
+      this.autoSubscribe('participant events', [nativeRtms.EVENT_PARTICIPANT_JOIN, nativeRtms.EVENT_PARTICIPANT_LEAVE]);
     } catch (e) {
       Logger.warn('client', `Failed to auto-subscribe to participant events: ${e}`);
     }
@@ -1145,7 +1850,7 @@ class Client extends nativeRtms.Client {
     this.setupEventHandler();
 
     try {
-      super.subscribeEvent([nativeRtms.EVENT_ACTIVE_SPEAKER_CHANGE]);
+      this.autoSubscribe('active speaker events', [nativeRtms.EVENT_ACTIVE_SPEAKER_CHANGE]);
     } catch (e) {
       Logger.warn('client', `Failed to auto-subscribe to active speaker events: ${e}`);
     }
@@ -1174,7 +1879,7 @@ class Client extends nativeRtms.Client {
     this.setupEventHandler();
 
     try {
-      super.subscribeEvent([nativeRtms.EVENT_SHARING_START, nativeRtms.EVENT_SHARING_STOP]);
+      this.autoSubscribe('sharing events', [nativeRtms.EVENT_SHARING_START, nativeRtms.EVENT_SHARING_STOP]);
     } catch (e) {
       Logger.warn('client', `Failed to auto-subscribe to sharing events: ${e}`);
     }
@@ -1202,7 +1907,7 @@ class Client extends nativeRtms.Client {
     this.setupEventHandler();
 
     try {
-      super.subscribeEvent([nativeRtms.EVENT_MEDIA_CONNECTION_INTERRUPTED]);
+      this.autoSubscribe('media connection interrupted events', [nativeRtms.EVENT_MEDIA_CONNECTION_INTERRUPTED]);
     } catch (e) {
       Logger.warn('client', `Failed to auto-subscribe to media connection interrupted events: ${e}`);
     }
@@ -1235,6 +1940,20 @@ class Client extends nativeRtms.Client {
   }
 
   /**
+   * Subscribe on behalf of a typed helper, with trace logging of the exact
+   * ids.
+   * @private
+   */
+  private autoSubscribe(helper: string, events: number[]): void {
+    Logger.trace('events', `${helper}: subscribing ${JSON.stringify(events)}`);
+    try {
+      super.subscribeEvent(events);
+    } finally {
+      drainNativeLogs();
+    }
+  }
+
+  /**
    * Start background polling for events
    * 
    * @private
@@ -1254,15 +1973,18 @@ class Client extends nativeRtms.Client {
         Logger.error('client', `Error during polling: ${errorMessage}`);
         this.stopPolling();
       }
+      drainNativeLogs();
     }, this.pollRate);
   }
   
   /**
-   * Stop background polling
-   * 
-   * @private
+   * Stop background polling.
+   *
+   * Polling stops automatically on leave(), release() and when the SDK reports
+   * that the session ended. Call this directly if you manage the client
+   * lifecycle yourself and want to stop delivering events without releasing.
    */
-  private stopPolling(): void {
+  stopPolling(): void {
     if (this.pollingInterval) {
       Logger.debug('client', 'Stopping polling');
       clearInterval(this.pollingInterval);
@@ -1296,8 +2018,33 @@ class Client extends nativeRtms.Client {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       Logger.error('client', `Error during leave: ${errorMessage}`);
       return false;
+    } finally {
+      drainNativeLogs();
     }
   }
+
+  /**
+   * Release native resources. Stops polling first, so a poll timer can never
+   * call into a released SDK handle. Safe to call more than once.
+   */
+  release(): boolean {
+    this.stopPolling();
+    try {
+      return super.release();
+    } finally {
+      drainNativeLogs();
+    }
+  }
+}
+
+/**
+ * Uninitialize the RTMS SDK (module-level, mirrors Python `rtms.uninitialize()`).
+ * A later join() re-initializes it.
+ *
+ * @category Common Functions
+ */
+function uninitialize(): boolean {
+  return Client.uninitialize();
 }
 
 /**
@@ -1327,7 +2074,13 @@ export default {
 
   // Utility functions
   generateSignature,
+  verifyWebhookSignature,
+  webhookValidationResponse,
+  uninitialize,
   isInitialized: () => isInitialized,
+
+  // Platform / SDK capabilities
+  SDK_PLATFORM: nativeRtms.SDK_PLATFORM as string,
 
   // Logger configuration
   configureLogger,

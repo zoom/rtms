@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>rtms-e2e-bot</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+</head>
+<body>
+<!--
+  RTMS probe bot: a guest that joins a meeting with the Zoom Meeting SDK for
+  Web (Client View, loaded from the Zoom CDN) and sends audio, video, chat and
+  screen share. Driven by tests/e2e/lib/bots.js through window.e2eBot.
+
+  Query parameters: v=<Meeting SDK version> (default 6.10.5); left=1 marks the
+  page the SDK navigates to after leaving (no SDK is loaded).
+-->
+<script>
+(function () {
+  'use strict';
+
+  const params = new URLSearchParams(location.search);
+  const VERSION = params.get('v') || '6.10.5';
+  const CDN = `https://source.zoom.us/${VERSION}/`;
+  // Client View CDN bundle and its vendor globals, in load order.
+  const SCRIPTS = [
+    'lib/vendor/react.min.js',
+    'lib/vendor/react-dom.min.js',
+    'lib/vendor/redux.min.js',
+    'lib/vendor/redux-thunk.min.js',
+    'lib/vendor/lodash.min.js',
+    `zoom-meeting-${VERSION}.min.js`,
+  ];
+  const LISTENED_EVENTS = [
+    'onUserJoin', 'onUserLeave', 'onUserUpdate', 'onUserIsInWaitingRoom', 'onMeetingStatus',
+    'onActiveSpeaker', 'onReceiveChatMsg', 'onShareContentChange', 'onJoinSpeed',
+    'onMediaCapturePermissionChange', 'onNetworkQualityChange', 'onRecordingChange',
+  ];
+  const MAX_EVENTS = 300;
+  const SETUP_MS = 25000; // after join: keep trying to connect audio, unmute and start video
+  // Informational popups that are safe to dismiss; never anything that leaves.
+  const DISMISS_TEXT = /^(got it|ok|okay|continue|i agree|agree|accept|confirm|close)$/i;
+
+  const st = {
+    version: VERSION,
+    left: params.get('left') === '1',
+    loaded: false,
+    initialized: false,
+    joining: false,
+    joined: false,
+    error: null,
+    userId: null,
+    audio: 'none',   // none | connected | muted | unmuted
+    video: 'unknown',// unknown | on | off
+    sharing: false,
+    waitingRoom: false,
+    crossOriginIsolated: self.crossOriginIsolated === true,
+    events: [],
+  };
+
+  function safe(value) {
+    try {
+      const s = JSON.stringify(value);
+      if (s === undefined) return null;
+      return s.length > 1000 ? s.slice(0, 1000) + '…' : JSON.parse(s);
+    } catch {
+      return String(value).slice(0, 1000);
+    }
+  }
+
+  function record(name, data) {
+    st.events.push({ t: Date.now(), name, data: safe(data) });
+    if (st.events.length > MAX_EVENTS) st.events.splice(0, st.events.length - MAX_EVENTS);
+  }
+
+  function errorText(e) {
+    if (!e) return 'unknown error';
+    if (typeof e === 'string') return e;
+    if (e instanceof Error) return e.message;
+    const parts = [e.errorCode ?? e.code, e.errorMessage ?? e.reason ?? e.message ?? e.type].filter((x) => x !== undefined && x !== null);
+    return parts.length ? parts.join(': ') : JSON.stringify(e);
+  }
+
+  function withTimeout(promise, ms, label) {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms); }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // Call a ZoomMtg method that reports through success/error callbacks
+  // (some versions also return a Promise; whichever settles first wins).
+  function sdk(method, args = {}) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const ok = (res) => { if (!settled) { settled = true; resolve(res); } };
+      const ko = (err) => { if (!settled) { settled = true; reject(new Error(`${method}: ${errorText(err)}`)); } };
+      try {
+        const ret = window.ZoomMtg[method]({ ...args, success: ok, error: ko });
+        if (ret && typeof ret.then === 'function') ret.then(ok, ko);
+      } catch (e) {
+        ko(e);
+      }
+    });
+  }
+
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.async = false;
+      s.onload = () => resolve();
+      s.onerror = () => reject(new Error(`failed to load ${src}`));
+      document.head.appendChild(s);
+    });
+  }
+
+  let loading = null;
+  function loadSdk() {
+    if (!loading) {
+      loading = (async () => {
+        for (const file of SCRIPTS) await loadScript(CDN + file);
+        if (!window.ZoomMtg) throw new Error('ZoomMtg global missing after loading the CDN bundle');
+        st.loaded = true;
+        record('sdk.loaded', { version: VERSION });
+      })();
+      loading.catch(() => { loading = null; });
+    }
+    return loading;
+  }
+
+  // ---- DOM helpers (Client View has no API for camera / audio join) ----
+
+  function visible(el) {
+    return !!el && !el.disabled && el.getClientRects().length > 0;
+  }
+
+  function find(selector) {
+    for (const el of document.querySelectorAll(selector)) if (visible(el)) return el;
+    return null;
+  }
+
+  function buttonByText(re, root = document) {
+    for (const el of root.querySelectorAll('button')) {
+      if (visible(el) && re.test((el.textContent || '').trim())) return el;
+    }
+    return null;
+  }
+
+  function footerAudioLabel() {
+    const b = find('button.join-audio-container__btn');
+    return b ? (b.getAttribute('aria-label') || '') : '';
+  }
+
+  function footerVideoLabel() {
+    const b = find('button.send-video-container__btn');
+    return b ? (b.getAttribute('aria-label') || '') : '';
+  }
+
+  // In the meeting when the meeting toolbar is on screen; in the waiting room
+  // when its page is shown instead. onUserIsInWaitingRoom alone is not proof:
+  // it also fires while a guest is being admitted.
+  function refreshRoomState() {
+    const toolbar = !!(find('button.join-audio-container__btn') || find('button.send-video-container__btn'));
+    const text = (document.body && document.body.innerText) || '';
+    st.waitingRoom = !toolbar && /host will let you in|waiting for the host to let you in/i.test(text);
+  }
+
+  function refreshMediaState() {
+    refreshRoomState();
+    const a = footerAudioLabel();
+    if (a === 'mute my microphone') st.audio = 'unmuted';
+    else if (a === 'unmute my microphone') st.audio = 'muted';
+    else if (a === 'join audio') st.audio = 'none';
+    const v = footerVideoLabel();
+    if (v === 'stop my video') st.video = 'on';
+    else if (v === 'start my video') st.video = 'off';
+    st.sharing = !!find('button.sharer-button--stop');
+  }
+
+  const lastClick = {};
+  function clickOnce(key, el, everyMs = 4000) {
+    const now = Date.now();
+    if (!el || (lastClick[key] && now - lastClick[key] < everyMs)) return false;
+    lastClick[key] = now;
+    el.click();
+    record(`ui.${key}`, (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 80));
+    return true;
+  }
+
+  // Runs for the page lifetime: dismisses notices and keeps computer audio
+  // connected. During the setup window it also unmutes and starts video;
+  // after that camera/mic are left to explicit actions.
+  let setupUntil = 0;
+  let want = { audio: true, video: true };
+  function tick() {
+    if (!st.joined && !st.joining) return;
+    // Consent / disclaimer notices can appear while joining.
+    for (const dlg of document.querySelectorAll('[role="dialog"], [role="alertdialog"], .zm-modal')) {
+      if (dlg.getClientRects().length === 0) continue;
+      const b = buttonByText(DISMISS_TEXT, dlg);
+      if (b) clickOnce('dismiss', b, 1500);
+    }
+    if (!st.joined) return;
+    if (want.audio) {
+      const pc = find('button.join-audio-by-voip__join-btn');
+      if (pc && /join audio by computer/i.test(pc.textContent || '')) clickOnce('joinComputerAudio', pc);
+      else if (footerAudioLabel() === 'join audio') clickOnce('footerJoinAudio', find('button.join-audio-container__btn'), 6000);
+    }
+    if (Date.now() < setupUntil) {
+      if (want.audio && footerAudioLabel() === 'unmute my microphone') {
+        clickOnce('unmute', find('button.join-audio-container__btn'));
+      }
+      if (want.video && footerVideoLabel() === 'start my video') {
+        clickOnce('startVideo', find('button.send-video-container__btn'), 5000);
+      }
+    }
+    refreshMediaState();
+  }
+  setInterval(() => { try { tick(); } catch (e) { record('tick.error', errorText(e)); } }, 1000);
+
+  // ---- SDK lifecycle ----
+
+  function listen() {
+    for (const name of LISTENED_EVENTS) {
+      try {
+        window.ZoomMtg.inMeetingServiceListener(name, (data) => {
+          record(name, data);
+          if (name === 'onMeetingStatus' && data && Number(data.meetingStatus) === 3) st.joined = false;
+          if (name === 'onUserLeave' && data && st.userId !== null && Number(data.userId) === st.userId) st.joined = false;
+        });
+      } catch (e) {
+        record('listener.unavailable', { name, error: errorText(e) });
+      }
+    }
+  }
+
+  async function initSdk(opts) {
+    if (st.initialized) return;
+    const Z = window.ZoomMtg;
+    Z.setZoomJSLib(`${CDN}lib`, '/av');
+    Z.preLoadWasm();
+    Z.prepareWebSDK();
+    listen();
+    await sdk('init', {
+      leaveUrl: opts.leaveUrl || `${location.origin}/bot.html?left=1`,
+      patchJsMedia: true,
+      debug: !!opts.debug,
+      isSupportAV: true,
+      isSupportChat: true,
+      screenShare: true,
+      sharingType: 'browser',       // prefer a tab: auto-selected by title
+      hideShareAudioOption: true,
+      disablePreview: true,         // join directly; media is enabled after join
+      enableWaitingRoomPreview: false,
+      isShowJoiningErrorDialog: false,
+      disableInvite: true,
+      disableCallOut: true,
+      disableRecord: true,
+      disablePictureInPicture: true,
+      defaultView: 'gallery',
+    });
+    st.initialized = true;
+    record('sdk.initialized', { crossOriginIsolated: st.crossOriginIsolated });
+  }
+
+  async function currentUserId() {
+    try {
+      const res = await withTimeout(sdk('getCurrentUser'), 5000, 'getCurrentUser');
+      const user = (res && res.result && res.result.currentUser) || (res && res.currentUser) || res;
+      const id = user && (user.userId ?? user.userID);
+      return id === undefined || id === null ? null : Number(id);
+    } catch (e) {
+      record('getCurrentUser.error', errorText(e));
+      return null;
+    }
+  }
+
+  // Wait until fn() is truthy or ms elapse; returns the last value.
+  async function until(fn, ms, step = 500) {
+    const end = Date.now() + ms;
+    let v = fn();
+    while (!v && Date.now() < end) {
+      await sleep(step);
+      v = fn();
+    }
+    return v;
+  }
+
+  // Connect computer audio, unmute and start video (bounded). The tick loop
+  // does the clicking; the mute API is tried as well.
+  async function setupMedia(opts) {
+    want = { audio: opts.joinAudio !== false, video: opts.startVideo !== false };
+    setupUntil = Date.now() + SETUP_MS;
+    if (want.audio) {
+      await until(() => { refreshMediaState(); return st.audio !== 'none'; }, 15000);
+      if (st.audio === 'muted' && st.userId !== null) {
+        try {
+          await withTimeout(sdk('mute', { userId: st.userId, mute: false }), 5000, 'mute');
+        } catch (e) {
+          record('unmute.api.error', errorText(e));
+        }
+      }
+      await until(() => { refreshMediaState(); return st.audio === 'unmuted'; }, 6000);
+    }
+    if (want.video) await until(() => { refreshMediaState(); return st.video === 'on'; }, 10000);
+    refreshMediaState();
+    return { audio: st.audio, video: st.video };
+  }
+
+  let joinPromise = null;
+  async function join(opts) {
+    if (st.left) throw new Error('this page is the leave page; reload bot.html to join');
+    if (st.joined) return { userId: st.userId, audio: st.audio, video: st.video };
+    if (joinPromise) return joinPromise;
+    joinPromise = (async () => {
+      st.joining = true;
+      st.error = null;
+      try {
+        await withTimeout(loadSdk(), 60000, 'loading the Meeting SDK');
+        await withTimeout(initSdk(opts), 30000, 'ZoomMtg.init');
+        await withTimeout(sdk('join', {
+          signature: opts.signature,
+          meetingNumber: String(opts.meetingNumber),
+          passWord: opts.passWord || '',
+          userName: opts.userName,
+          userEmail: opts.userEmail || '',
+        }), opts.timeoutMs || 90000, 'ZoomMtg.join');
+        st.joined = true;
+        record('joined', { userName: opts.userName });
+        st.userId = await currentUserId();
+        const media = await setupMedia(opts);
+        return { userId: st.userId, ...media };
+      } catch (e) {
+        st.error = errorText(e);
+        record('join.error', st.error);
+        throw new Error(st.error);
+      } finally {
+        st.joining = false;
+        joinPromise = null;
+      }
+    })();
+    return joinPromise;
+  }
+
+  async function sendChat(text) {
+    if (!st.joined) throw new Error('not joined');
+    await withTimeout(sdk('sendChat', { message: String(text) }), 10000, 'sendChat');
+    record('chat.sent', { length: String(text).length });
+    return true;
+  }
+
+  async function startShare() {
+    if (!st.joined) throw new Error('not joined');
+    // The success callback can fire before capture starts, so also wait for
+    // the sharer control bar.
+    const started = sdk('startScreenShare', { hideShareAudioOption: true });
+    started.catch(() => {});
+    await withTimeout(started, 20000, 'startScreenShare');
+    const ok = await until(() => { refreshMediaState(); return st.sharing; }, 15000);
+    if (!ok) throw new Error('startScreenShare returned but the sharing control bar did not appear');
+    record('share.started', null);
+    return true;
+  }
+
+  async function leave() {
+    if (!st.joined) return false;
+    want = { audio: false, video: false };
+    await withTimeout(sdk('leaveMeeting', { confirm: false }), 15000, 'leaveMeeting');
+    st.joined = false;
+    record('left', null);
+    return true;
+  }
+
+  function state() {
+    refreshMediaState();
+    return JSON.parse(JSON.stringify(st));
+  }
+
+  // Lets bots.js stop the setup loop from undoing an explicit camera/mic action.
+  function setWant(next) {
+    want = { ...want, ...next };
+    setupUntil = 0;
+    return want;
+  }
+
+  window.e2eBot = { join, sendChat, startShare, leave, state, setWant };
+  if (st.left) {
+    document.body.textContent = 'left the meeting';
+    return;
+  }
+  // Target for a real (Playwright) click before startShare: getDisplayMedia
+  // may require user activation, which page.evaluate() does not provide.
+  const gesture = document.createElement('button');
+  gesture.id = 'e2e-gesture';
+  gesture.type = 'button';
+  gesture.tabIndex = -1;
+  gesture.setAttribute('aria-hidden', 'true');
+  gesture.style.cssText = 'position:fixed;left:0;top:0;width:4px;height:4px;opacity:0.01;z-index:2147483647;border:0;padding:0;';
+  document.body.appendChild(gesture);
+})();
+</script>
+</body>
+</html>

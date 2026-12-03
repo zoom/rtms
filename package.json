@@ -1,6 +1,6 @@
 {
   "name": "@zoom/rtms",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Node.js Wrapper for the Zoom RTMS C SDK",
   "main": "./build/Release/index.js",
   "types": "rtms.d.ts",
@@ -10,21 +10,31 @@
   },
   "dependencies": {
     "bindings": "^1.5.0",
-    "node-addon-api": "^8.5.0",
+    "node-addon-api": "^8.7.0",
     "prebuild-install": "^7.1.3",
-    "tar": "^7.5.6"
+    "tar": "^8.0.4"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",
     "cmake-js": "^8.0.0",
-    "ts-jest": "^29.4.6",
-    "typedoc": "^0.28.14",
-    "typedoc-plugin-missing-exports": "^4.1.2",
+    "jest": "^30.3.0",
+    "playwright": "1.65.2",
+    "ts-jest": "^29.4.9",
+    "typedoc": "^0.28.19",
+    "typedoc-plugin-missing-exports": "^4.1.3",
     "typescript": "^5.9.3"
   },
   "overrides": {
     "tar-fs": ">=2.1.4",
-    "form-data": ">=4.0.4"
+    "form-data": ">=4.0.4",
+    "test-exclude": {
+      ".": "^7.0.1",
+      "minimatch": "^11.0.9"
+    },
+    "glob": "^14.0.6",
+    "cmake-js": {
+      "tar": "7.5.21"
+    }
   },
   "binary": {
     "napi_versions": [
@@ -32,17 +42,28 @@
       10
     ]
   },
+  "rtmsSdk": {
+    "linux": {
+      "release": "linux-1.0.6",
+      "sha256": "377069d34e150777565924f0233691748dfada1d2f5e88954b72979115911a30"
+    },
+    "darwin": {
+      "release": "macos-1.0.4",
+      "sha256": "117d693780d88bc1b8e87f5a4176bda951c8213648cc586a130ed338291b4568"
+    }
+  },
   "files": [
     "CMakeLists.txt",
     "index.ts",
     "lib/darwin-arm64/.gitkeep",
-    "lib/include/.gitkeep/",
+    "lib/include/.gitkeep",
     "lib/linux-x64/.gitkeep",
     "rtms.d.ts",
-    "scripts",
-    "src/{node,rtms}.cpp",
+    "scripts/install.js",
+    "scripts/check-deps.js",
+    "src/{node,rtms,rtms_log}.cpp",
     "src/rtms.h",
-    "tests",
+    "src/rtms_log.h",
     "tsconfig.json"
   ],
   "repository": {
@@ -81,6 +102,10 @@
   ],
   "license": "MIT",
   "engines": {
-    "node": ">=22.0.0"
+    "node": "^22.20.0 || >=24.5.0"
+  },
+  "allowScripts": {
+    "fsevents@2.3.3": true,
+    "unrs-resolver@1.11.1": true
   }
 }

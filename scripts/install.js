@@ -10,7 +10,7 @@
  * This script does NOT require Task - it's for end users, not contributors
  */
 
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { existsSync, readdirSync, unlinkSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
@@ -67,10 +67,10 @@ function extractFrameworks(buildDir) {
   for (const archive of frameworkArchives) {
     const archivePath = join(buildDir, archive);
     try {
-      tar.extract({
+      // tar 8 removed the `sync` option in favour of extractSync()
+      tar.extractSync({
         file: archivePath,
-        cwd: buildDir,
-        sync: true
+        cwd: buildDir
       });
       // Remove the archive after extraction to save space
       unlinkSync(archivePath);
@@ -93,7 +93,9 @@ function installPrebuild() {
     // PATH isn't augmented, so resolve from local node_modules/.bin/ if present.
     const localBin = join(__dirname, '..', 'node_modules', '.bin', 'prebuild-install');
     const prebuildCmd = existsSync(localBin) ? localBin : 'prebuild-install';
-    execSync(`${prebuildCmd} -r napi`, {
+    // execFileSync (no shell): the resolved path may contain spaces or shell
+    // metacharacters if the project lives in an unusual directory.
+    execFileSync(prebuildCmd, ['-r', 'napi'], {
       stdio: 'inherit',
       env: process.env
     });
@@ -138,7 +140,7 @@ function main() {
     warning('No prebuilt binary available for your platform.');
     console.log();
     console.log('To build from source, you will need:');
-    console.log(`  ${colors.dim}1. Node.js >= 20.3.0${colors.reset}`);
+    console.log(`  ${colors.dim}1. Node.js 22.20.0+ or 24.5.0+${colors.reset}`);
     console.log(`  ${colors.dim}2. CMake >= 3.25${colors.reset}`);
     console.log(`  ${colors.dim}3. C++ build tools${colors.reset}`);
     console.log(`  ${colors.dim}4. Zoom RTMS SDK files${colors.reset}`);

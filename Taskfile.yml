@@ -4,8 +4,8 @@ version: '3'
 vars:
   BUILD_TYPE: '{{.BUILD_TYPE | default "Release"}}'
   RTMS_DEBUG: '{{.RTMS_DEBUG | default "OFF"}}'
-  NODE_VERSION: "22"
-  PYTHON_VERSION: "3.13"
+  NODE_VERSION: "26"     # Active LTS (build/recommended); minimum supported is 22
+  PYTHON_VERSION: "3.15"  # current (build/recommended); minimum supported is 3.11
   CMAKE_VERSION: "3.25"
 
 # Environment variables for all tasks
@@ -39,14 +39,25 @@ tasks:
 
   build:js:
     desc: "Build Node.js bindings (local platform)"
+    # Fingerprints live in .task/ inside the repo, which Docker shares with the
+    # host: key them by platform and verify the binary's format, otherwise a
+    # macOS build counts as "up to date" inside the Linux container (and vice versa).
+    label: 'build:js-{{OS}}-{{ARCH}}'
+    status:
+      - test -f build/{{.BUILD_TYPE}}/rtms.node
+      - file build/{{.BUILD_TYPE}}/rtms.node | grep -q '{{if eq OS "darwin"}}Mach-O{{else}}ELF{{end}}'
     cmds:
       - npx cmake-js compile --CDCMAKE_BUILD_TYPE={{.BUILD_TYPE}} --CDRTMS_DEBUG={{.RTMS_DEBUG}}
     sources:
       - src/**/*.cpp
       - src/**/*.h
+      - lib/*/include/**/*.h
       - lib/include/**/*.h
       - CMakeLists.txt
       - package.json
+      - index.ts
+      - rtms.d.ts
+      - tsconfig.json
     generates:
       - build/{{.BUILD_TYPE}}/rtms.node
       - build/{{.BUILD_TYPE}}/index.js
@@ -67,6 +78,7 @@ tasks:
 
   build:py:
     desc: "Build Python wheel (local platform)"
+    label: 'build:py-{{OS}}-{{ARCH}}'   # per-platform fingerprints (see build:js)
     cmds:
       - mkdir -p dist/py
       # Remove any existing wheels for the current platform to avoid conflicts
@@ -81,6 +93,7 @@ tasks:
       - src/**/*.cpp
       - src/**/*.h
       - src/**/*.py
+      - lib/*/include/**/*.h
       - lib/include/**/*.h
       - CMakeLists.txt
       - pyproject.toml
@@ -121,21 +134,21 @@ tasks:
     desc: "Build Python wheels for all versions using cibuildwheel (auto-detect platform)"
     deps: [doctor]
     cmds:
-      - pip install cibuildwheel
+      - pip install -U "cibuildwheel==4.3.5"
       - cibuildwheel --platform auto --output-dir dist/py
 
   build:py:cibuildwheel:linux:
     desc: "Build Python wheels for Linux (all versions via cibuildwheel's Docker)"
     deps: [doctor]
     cmds:
-      - pip install cibuildwheel
+      - pip install -U "cibuildwheel==4.3.5"
       - cibuildwheel --platform linux --output-dir dist/py
 
   build:py:cibuildwheel:darwin:
     desc: "Build Python wheels for macOS (all versions)"
     deps: [doctor]
     cmds:
-      - pip install cibuildwheel
+      - pip install -U "cibuildwheel==4.3.5"
       - cibuildwheel --platform macos --output-dir dist/py
 
   # =============================================================================
@@ -216,13 +229,13 @@ tasks:
     desc: "Run Node.js tests (local)"
     deps: [build:js]
     cmds:
-      - npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts
+      - npx jest tests/unit/ts/rtms.test.ts tests/unit/ts/rtms.wrapper.test.ts tests/unit/ts/rtms.v12.test.ts tests/unit/ts/e2e-lib.test.js
 
   test:js:integration:
     desc: "Run npm pack → install → load integration test"
     deps: [build:js]
     cmds:
-      - npx jest tests/ts/pack-install.test.js --testTimeout=120000
+      - npx jest tests/unit/ts/pack-install.test.js --testTimeout=120000
 
   test:js:linux:
     desc: "Run Node.js tests in Linux Docker"
@@ -234,7 +247,7 @@ tasks:
     deps: [build:py]
     cmds:
       - .venv/bin/pip install --force-reinstall --find-links=dist/py rtms --quiet
-      - .venv/bin/pytest tests/py/test_rtms.py -v
+      - .venv/bin/pytest tests/unit/py/test_rtms.py tests/unit/py/test_v12.py -v
 
   test:py:linux:
     desc: "Run Python tests in Linux Docker"
@@ -242,11 +255,21 @@ tasks:
       - docker compose run --rm test-py
 
   test:cpp:
-    desc: "Build and run C++ unit tests (no SDK binary required)"
+    desc: "Build and run C++ unit tests (no SDK binary required). SANITIZE=ON enables ASan/UBSan"
     cmds:
-      - cmake -B build/tests -DRTMS_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
+      - cmake -B build/tests -DRTMS_BUILD_TESTS=ON -DRTMS_TESTS_SANITIZE={{.SANITIZE | default "OFF"}} -DCMAKE_BUILD_TYPE=Debug
       - cmake --build build/tests --target rtms_tests -j$(nproc 2>/dev/null || sysctl -n hw.logicalcpu)
       - cd build/tests && ctest --output-on-failure
+
+  test:cpp:linux:
+    desc: "Build and run C++ unit tests in Linux Docker against the linux-x64 SDK headers (ASan/UBSan)"
+    cmds:
+      # Single-quoted so $(nproc) is expanded inside the container, not on the host.
+      - >-
+        docker compose run --rm build sh -c
+        'cmake -B /tmp/rtms-cpp-tests -DRTMS_BUILD_TESTS=ON -DRTMS_TESTS_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug
+        && cmake --build /tmp/rtms-cpp-tests --target rtms_tests -j$(nproc)
+        && cd /tmp/rtms-cpp-tests && ctest --output-on-failure'
 
   test:local:
     desc: "Run all tests locally"
@@ -298,6 +321,50 @@ tasks:
     desc: "Run interactive Python manual test in Linux Docker"
     cmds:
       - docker compose run --rm -it --service-ports test-py sh -c "task build:py && task repair:py && pip install --force-reinstall dist/py/*manylinux*.whl && python3 test.py"
+
+  # =============================================================================
+  # Live E2E Probe (macOS host; see tests/e2e/README.md)
+  # =============================================================================
+  # Settings come from .env, overridden by .env.test. Extra arguments
+  # are passed to tests/e2e/run.js: task e2e -- <args>
+
+  e2e:setup:
+    desc: "Install the live probe's browser and check macOS tools"
+    cmds:
+      - npx playwright install chromium
+      - |
+        missing=""
+        for tool in say afconvert; do
+          command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+        done
+        if [ -n "$missing" ]; then
+          echo "Missing macOS tools:$missing (the probe generates its bot audio with them; run it on macOS)." >&2
+          exit 1
+        fi
+      - |
+        echo ""
+        echo "Next steps:"
+        echo "  1. cp tests/.env.test.example .env.test   # then fill it in"
+        echo "  2. task e2e:preflight                                 # checks every live assumption once"
+        echo "  3. task e2e:smoke   (or: task e2e)                    # run the probe"
+        echo "See tests/e2e/README.md for the one-time Zoom account setup."
+
+  e2e:
+    desc: "Run the live probe (RTMS_E2E_SUITE, default full)"
+    cmds:
+      - node --env-file-if-exists=.env --env-file-if-exists=.env.test tests/e2e/run.js {{.CLI_ARGS}}
+
+  e2e:smoke:
+    desc: "Run the live probe's smoke suite"
+    env:
+      RTMS_E2E_SUITE: smoke
+    cmds:
+      - node --env-file-if-exists=.env --env-file-if-exists=.env.test tests/e2e/run.js {{.CLI_ARGS}}
+
+  e2e:preflight:
+    desc: "Check the live probe's setup without running scenarios"
+    cmds:
+      - node --env-file-if-exists=.env --env-file-if-exists=.env.test tests/e2e/run.js --preflight {{.CLI_ARGS}}
 
   # =============================================================================
   # Documentation Tasks
@@ -443,7 +510,7 @@ tasks:
   dev:watch:
     desc: "Watch for changes and rebuild (requires watchexec)"
     cmds:
-      - watchexec -w src -w lib/include -e cpp,h -- task build:js
+      - watchexec -w src -w lib -e cpp,h -- task build:js
 
   dev:shell:
     desc: "Open interactive shell in Docker build environment"

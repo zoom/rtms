@@ -4,8 +4,8 @@
  * Doctor script - Verifies system meets minimum requirements
  *
  * Checks:
- * - Node.js version (>=20.3.0)
- * - Python version (>=3.10)
+ * - Node.js version (^22.20.0 || >=24.5.0)
+ * - Python version (>=3.11)
  * - CMake version (>=3.25)
  * - Docker version (>=20.0)
  * - Zoom RTMS SDK presence
@@ -37,26 +37,31 @@ const colors = {
 // Requirements configuration
 const REQUIREMENTS = {
   node: {
-    min: '20.3.0',
-    recommended: '24',
+    // The Linux RTMS SDK needs a Node.js that bundles OpenSSL 3.5 or newer:
+    // 22.20.0+ on the 22 line and 24.5.0+ on the 24 line.
+    min: '22.20.0',
+    minByMajor: { 24: '24.5.0' },
+    recommended: '26',
     command: 'node --version',
     parser: (output) => output.trim().replace('v', '')
   },
   python: {
-    min: '3.10',
-    recommended: '3.13',
+    min: '3.11',
+    recommended: '3.15',
     command: 'python3 --version',
     parser: (output) => output.trim().split(' ')[1]
   },
   cmake: {
     min: '3.25',
     recommended: '3.28',
+    recommendedAtLeast: true,  // newer CMake is fine
     command: 'cmake --version',
     parser: (output) => output.trim().split('\n')[0].split(' ')[2]
   },
   docker: {
     min: '20.0',
     recommended: '28.5',
+    recommendedAtLeast: true,  // newer Docker is fine
     command: 'docker --version',
     parser: (output) => output.trim().split(' ')[2].replace(',', ''),
     optional: true  // Docker is optional (only needed for Linux builds)
@@ -126,16 +131,22 @@ function checkRequirement(name, config) {
   }
 
   const parsedVersion = config.parser(version);
-  const comparison = compareVersions(parsedVersion, config.min);
+  const lineMin = config.minByMajor?.[parseVersion(parsedVersion).major];
+  const required = lineMin && compareVersions(lineMin, config.min) > 0 ? lineMin : config.min;
+  const comparison = compareVersions(parsedVersion, required);
 
   if (comparison < 0) {
-    console.log(`${colors.red}✗${colors.reset} ${colors.bold}${name}${colors.reset} ${parsedVersion} ${colors.dim}(need ${config.min}+)${colors.reset}`);
+    console.log(`${colors.red}✗${colors.reset} ${colors.bold}${name}${colors.reset} ${parsedVersion} ${colors.dim}(need ${required}+)${colors.reset}`);
     console.log(`${colors.dim}  Upgrade: ${getUpgradeInstructions(name)}${colors.reset}`);
-    return { status: 'outdated', name, version: parsedVersion, required: config.min };
+    return { status: 'outdated', name, version: parsedVersion, required };
   }
 
-  // Check if it's the recommended version
-  if (parsedVersion.startsWith(config.recommended.replace('.x', '').replace('+', ''))) {
+  // Check if it's the recommended version. Runtimes (node/python) recommend a
+  // specific release line (prefix match); build tools recommend a floor.
+  const isRecommended = config.recommendedAtLeast
+    ? compareVersions(parsedVersion, config.recommended) >= 0
+    : parsedVersion.startsWith(config.recommended.replace('.x', '').replace('+', ''));
+  if (isRecommended) {
     console.log(`${colors.green}✓${colors.reset} ${colors.bold}${name}${colors.reset} ${parsedVersion} ${colors.dim}(recommended)${colors.reset}`);
     return { status: 'recommended', name, version: parsedVersion };
   } else {
@@ -163,8 +174,8 @@ function getInstallInstructions(tool) {
  */
 function getUpgradeInstructions(tool) {
   const instructions = {
-    node: 'nvm install 24 or download from https://nodejs.org/',
-    python: 'pyenv install 3.13 or download from https://www.python.org/',
+    node: 'nvm install 26 or download from https://nodejs.org/',
+    python: 'pyenv install 3.15 or download from https://www.python.org/',
     cmake: 'brew upgrade cmake or download from https://cmake.org/',
     docker: 'Check Docker Desktop for updates',
     task: 'brew upgrade go-task or download from https://taskfile.dev/'
@@ -212,9 +223,15 @@ function checkSDK() {
     return { status: 'missing', name: 'SDK' };
   }
 
-  // Check for header files
-  const includeDir = join(PROJECT_ROOT, 'lib', 'include');
-  const requiredHeaders = ['rtms_csdk.h', 'rtms_common.h'];
+  // Check for header files. Headers are per-platform (lib/<platform>/include)
+  // because Linux and macOS can ship different SDK releases whose headers are
+  // not ABI-compatible. lib/include is the legacy shared location (fallback).
+  // The wrapper uses the C++ API (rtms_sdk.h); rtms_csdk.h is not required.
+  const requiredHeaders = ['rtms_sdk.h', 'rtms_common.h'];
+  const candidateDirs = [join(sdkDir, 'include'), join(PROJECT_ROOT, 'lib', 'include')];
+  const includeDir = candidateDirs.find(dir =>
+    requiredHeaders.every(header => fs.existsSync(join(dir, header)))
+  ) || candidateDirs[0];
   const missingHeaders = requiredHeaders.filter(header => {
     return !fs.existsSync(join(includeDir, header));
   });
@@ -225,7 +242,15 @@ function checkSDK() {
     return { status: 'incomplete', name: 'SDK Headers' };
   }
 
-  console.log(`${colors.green}✓${colors.reset} ${colors.bold}Zoom RTMS SDK${colors.reset} found ${colors.dim}(${mappedPlatform})${colors.reset}`);
+  // Report which SDK API the headers expose (set_option: SRT, protobuf, chat, ZCC channel_id).
+  let apiNote = 'no options API';
+  try {
+    const sdkHeader = fs.readFileSync(join(includeDir, 'rtms_sdk.h'), 'utf8');
+    if (/\bset_option\s*\(/.test(sdkHeader)) apiNote = 'options API: SRT/protobuf/chat';
+  } catch { /* already validated above */ }
+  const relInclude = includeDir.startsWith(sdkDir) ? `lib/${mappedPlatform}/include` : 'lib/include (legacy shared)';
+
+  console.log(`${colors.green}✓${colors.reset} ${colors.bold}Zoom RTMS SDK${colors.reset} found ${colors.dim}(${mappedPlatform}; headers: ${relInclude}; ${apiNote})${colors.reset}`);
   return { status: 'ok', name: 'SDK' };
 }
 

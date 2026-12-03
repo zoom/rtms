@@ -55,9 +55,10 @@ on:
         default: false
     # No secrets needed - uses Trusted Publishing (OIDC) for both npm and PyPI
 
+# Least privilege by default; publish/release jobs elevate explicitly.
+# When called from main.yml, the caller job's permissions are the ceiling.
 permissions:
-  contents: write  # Needed for creating tags and releases
-  id-token: write  # Needed for Trusted Publishing (OIDC) - npm and PyPI
+  contents: read
 
 jobs:
   # Job 1: Detect what to publish
@@ -75,137 +76,175 @@ jobs:
       pypi_target: ${{ steps.detect.outputs.pypi_target }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Detect language and version
         id: detect
+        # All caller-controlled values are passed through env (never interpolated
+        # into the script) and validated before use.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          IN_LANGUAGE: ${{ inputs.language }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_DRY_RUN: ${{ inputs.dry_run }}
+          IN_USE_EXISTING: ${{ inputs.use_existing_artifacts }}
+          IN_TARGET: ${{ inputs.target }}
         run: |
+          set -euo pipefail
+          SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-(rc|alpha|beta)(\.?[0-9]+)*)?$'
+
+          validate_version() {
+            if [[ ! "$1" =~ $SEMVER_RE ]]; then
+              echo "::error::Invalid version '$1' (expected X.Y.Z or X.Y.Z-rc.N/-alpha.N/-beta.N)"
+              exit 1
+            fi
+          }
+          validate_language() {
+            if [[ "$1" != "node" && "$1" != "python" ]]; then
+              echo "::error::Invalid language '$1' (expected node or python)"
+              exit 1
+            fi
+          }
           # Helper function to check if version is a prerelease (rc, alpha, beta)
           is_prerelease() {
             [[ "$1" == *"-rc"* ]] || [[ "$1" == *"-alpha"* ]] || [[ "$1" == *"-beta"* ]]
           }
-
           # Helper function to extract base version (strip prerelease suffix)
           get_base_version() {
             echo "$1" | sed 's/-rc.*//' | sed 's/-alpha.*//' | sed 's/-beta.*//'
           }
 
-          # Detect trigger type and set appropriate values
-          if [[ "${{ github.event_name }}" == "workflow_call" ]]; then
-            # Called from main.yml
-            echo "language=${{ inputs.language }}" >> $GITHUB_OUTPUT
-            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
-            echo "base_version=${{ inputs.version }}" >> $GITHUB_OUTPUT
-            echo "should_publish=${{ inputs.dry_run == false }}" >> $GITHUB_OUTPUT
-            echo "is_prerelease=false" >> $GITHUB_OUTPUT
-            echo "is_workflow_call=true" >> $GITHUB_OUTPUT
-            echo "use_existing_artifacts=${{ inputs.use_existing_artifacts }}" >> $GITHUB_OUTPUT
-            echo "pypi_target=prod" >> $GITHUB_OUTPUT
-            echo "Triggered via workflow_call from main.yml"
-          elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          # NOTE: inside a reusable workflow, github.event_name is the CALLER's
+          # event (e.g. "push"), never "workflow_call". A workflow_call is
+          # identified by the inputs being present on a non-dispatch event.
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             # Manual trigger
-            VERSION="${{ github.event.inputs.version }}"
-            BASE_VERSION=$(get_base_version "$VERSION")
-            echo "language=${{ github.event.inputs.language }}" >> $GITHUB_OUTPUT
-            echo "version=$VERSION" >> $GITHUB_OUTPUT
-            echo "base_version=$BASE_VERSION" >> $GITHUB_OUTPUT
-            echo "should_publish=${{ github.event.inputs.dry_run == 'false' }}" >> $GITHUB_OUTPUT
-            if is_prerelease "$VERSION"; then
-              echo "is_prerelease=true" >> $GITHUB_OUTPUT
-            else
-              echo "is_prerelease=false" >> $GITHUB_OUTPUT
+            validate_language "$IN_LANGUAGE"
+            validate_version "$IN_VERSION"
+            if [[ "$IN_TARGET" != "test" && "$IN_TARGET" != "prod" ]]; then
+              echo "::error::Invalid target '$IN_TARGET'"; exit 1
             fi
-            echo "is_workflow_call=false" >> $GITHUB_OUTPUT
-            echo "use_existing_artifacts=false" >> $GITHUB_OUTPUT
-            echo "pypi_target=${{ github.event.inputs.target }}" >> $GITHUB_OUTPUT
+            BASE_VERSION=$(get_base_version "$IN_VERSION")
+            echo "language=$IN_LANGUAGE" >> "$GITHUB_OUTPUT"
+            echo "version=$IN_VERSION" >> "$GITHUB_OUTPUT"
+            echo "base_version=$BASE_VERSION" >> "$GITHUB_OUTPUT"
+            if [[ "$IN_DRY_RUN" == "false" ]]; then
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            fi
+            if is_prerelease "$IN_VERSION"; then
+              echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            fi
+            echo "is_workflow_call=false" >> "$GITHUB_OUTPUT"
+            echo "use_existing_artifacts=false" >> "$GITHUB_OUTPUT"
+            echo "pypi_target=$IN_TARGET" >> "$GITHUB_OUTPUT"
             echo "Triggered via workflow_dispatch (manual)"
-          elif [[ "${{ github.ref }}" == refs/tags/js-v* ]]; then
+          elif [[ -n "$IN_LANGUAGE" ]]; then
+            # Called from main.yml (workflow_call)
+            validate_language "$IN_LANGUAGE"
+            validate_version "$IN_VERSION"
+            echo "language=$IN_LANGUAGE" >> "$GITHUB_OUTPUT"
+            echo "version=$IN_VERSION" >> "$GITHUB_OUTPUT"
+            echo "base_version=$IN_VERSION" >> "$GITHUB_OUTPUT"
+            if [[ "$IN_DRY_RUN" == "true" ]]; then
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            fi
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "is_workflow_call=true" >> "$GITHUB_OUTPUT"
+            if [[ "$IN_USE_EXISTING" == "true" ]]; then
+              echo "use_existing_artifacts=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "use_existing_artifacts=false" >> "$GITHUB_OUTPUT"
+            fi
+            echo "pypi_target=prod" >> "$GITHUB_OUTPUT"
+            echo "Triggered via workflow_call from main.yml (caller event: $EVENT_NAME)"
+          elif [[ "$GIT_REF" == refs/tags/js-v* ]]; then
             # Tag push for Node.js
-            VERSION="${GITHUB_REF#refs/tags/js-v}"
+            VERSION="${GIT_REF#refs/tags/js-v}"
+            validate_version "$VERSION"
             BASE_VERSION=$(get_base_version "$VERSION")
-            echo "language=node" >> $GITHUB_OUTPUT
-            echo "version=$VERSION" >> $GITHUB_OUTPUT
-            echo "base_version=$BASE_VERSION" >> $GITHUB_OUTPUT
-            echo "is_workflow_call=false" >> $GITHUB_OUTPUT
-            echo "use_existing_artifacts=false" >> $GITHUB_OUTPUT
+            echo "language=node" >> "$GITHUB_OUTPUT"
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "base_version=$BASE_VERSION" >> "$GITHUB_OUTPUT"
+            echo "is_workflow_call=false" >> "$GITHUB_OUTPUT"
+            echo "use_existing_artifacts=false" >> "$GITHUB_OUTPUT"
             # RC/prerelease tags → dry-run for Node.js (no test npm registry)
             if is_prerelease "$VERSION"; then
-              echo "is_prerelease=true" >> $GITHUB_OUTPUT
-              echo "should_publish=false" >> $GITHUB_OUTPUT
+              echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
               echo "⚠️ Prerelease tag detected: Node.js will run in dry-run mode"
             else
-              echo "is_prerelease=false" >> $GITHUB_OUTPUT
-              echo "should_publish=true" >> $GITHUB_OUTPUT
+              echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
             fi
-            echo "pypi_target=prod" >> $GITHUB_OUTPUT
+            echo "pypi_target=prod" >> "$GITHUB_OUTPUT"
             echo "Triggered via tag push: js-v$VERSION"
-          elif [[ "${{ github.ref }}" == refs/tags/py-v* ]]; then
+          elif [[ "$GIT_REF" == refs/tags/py-v* ]]; then
             # Tag push for Python
-            VERSION="${GITHUB_REF#refs/tags/py-v}"
+            VERSION="${GIT_REF#refs/tags/py-v}"
+            validate_version "$VERSION"
             BASE_VERSION=$(get_base_version "$VERSION")
-            echo "language=python" >> $GITHUB_OUTPUT
-            echo "version=$VERSION" >> $GITHUB_OUTPUT
-            echo "base_version=$BASE_VERSION" >> $GITHUB_OUTPUT
-            echo "is_workflow_call=false" >> $GITHUB_OUTPUT
-            echo "use_existing_artifacts=false" >> $GITHUB_OUTPUT
+            echo "language=python" >> "$GITHUB_OUTPUT"
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "base_version=$BASE_VERSION" >> "$GITHUB_OUTPUT"
+            echo "is_workflow_call=false" >> "$GITHUB_OUTPUT"
+            echo "use_existing_artifacts=false" >> "$GITHUB_OUTPUT"
             # RC/prerelease tags → publish to TestPyPI instead of PyPI
             if is_prerelease "$VERSION"; then
-              echo "is_prerelease=true" >> $GITHUB_OUTPUT
-              echo "should_publish=true" >> $GITHUB_OUTPUT
-              echo "pypi_target=test" >> $GITHUB_OUTPUT
+              echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+              echo "pypi_target=test" >> "$GITHUB_OUTPUT"
               echo "⚠️ Prerelease tag detected: Python will publish to TestPyPI"
             else
-              echo "is_prerelease=false" >> $GITHUB_OUTPUT
-              echo "should_publish=true" >> $GITHUB_OUTPUT
-              echo "pypi_target=prod" >> $GITHUB_OUTPUT
+              echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+              echo "pypi_target=prod" >> "$GITHUB_OUTPUT"
             fi
             echo "Triggered via tag push: py-v$VERSION"
           else
-            echo "should_publish=false" >> $GITHUB_OUTPUT
-            echo "is_prerelease=false" >> $GITHUB_OUTPUT
-            echo "pypi_target=prod" >> $GITHUB_OUTPUT
-            echo "Unknown trigger type"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "pypi_target=prod" >> "$GITHUB_OUTPUT"
+            echo "::warning::Unknown trigger type (event=$EVENT_NAME ref=$GIT_REF) - nothing will be published"
           fi
 
       - name: Validate version matches package
-        if: steps.detect.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call'
+        if: steps.detect.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch' || steps.detect.outputs.is_workflow_call == 'true'
+        env:
+          TAG_VERSION: ${{ steps.detect.outputs.version }}
+          BASE_VERSION: ${{ steps.detect.outputs.base_version }}
+          IS_PRERELEASE: ${{ steps.detect.outputs.is_prerelease }}
+          LANGUAGE: ${{ steps.detect.outputs.language }}
         run: |
-          TAG_VERSION="${{ steps.detect.outputs.version }}"
-          BASE_VERSION="${{ steps.detect.outputs.base_version }}"
-          IS_PRERELEASE="${{ steps.detect.outputs.is_prerelease }}"
-
-          if [[ "${{ steps.detect.outputs.language }}" == "node" ]]; then
+          set -euo pipefail
+          if [[ "$LANGUAGE" == "node" ]]; then
             PKG_VERSION=$(node -p "require('./package.json').version")
-            # For prereleases, validate base version matches package version
-            if [[ "$IS_PRERELEASE" == "true" ]]; then
-              if [[ "$PKG_VERSION" != "$BASE_VERSION" ]]; then
-                echo "Error: Base version $BASE_VERSION doesn't match package.json version $PKG_VERSION"
-                exit 1
-              fi
-              echo "✓ Prerelease version validated: tag=$TAG_VERSION, package=$PKG_VERSION"
-            else
-              if [[ "$PKG_VERSION" != "$TAG_VERSION" ]]; then
-                echo "Error: Version $TAG_VERSION doesn't match package.json version $PKG_VERSION"
-                exit 1
-              fi
-              echo "✓ Version validated: $PKG_VERSION"
-            fi
-          elif [[ "${{ steps.detect.outputs.language }}" == "python" ]]; then
+            PKG_FILE=package.json
+          elif [[ "$LANGUAGE" == "python" ]]; then
             PKG_VERSION=$(grep '^version = ' pyproject.toml | cut -d'"' -f2)
-            # For prereleases, validate base version matches package version
-            if [[ "$IS_PRERELEASE" == "true" ]]; then
-              if [[ "$PKG_VERSION" != "$BASE_VERSION" ]]; then
-                echo "Error: Base version $BASE_VERSION doesn't match pyproject.toml version $PKG_VERSION"
-                exit 1
-              fi
-              echo "✓ Prerelease version validated: tag=$TAG_VERSION, package=$PKG_VERSION"
-            else
-              if [[ "$PKG_VERSION" != "$TAG_VERSION" ]]; then
-                echo "Error: Version $TAG_VERSION doesn't match pyproject.toml version $PKG_VERSION"
-                exit 1
-              fi
-              echo "✓ Version validated: $PKG_VERSION"
+            PKG_FILE=pyproject.toml
+          else
+            echo "::error::No language detected"; exit 1
+          fi
+          # For prereleases, validate base version matches package version
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            if [[ "$PKG_VERSION" != "$BASE_VERSION" ]]; then
+              echo "Error: Base version $BASE_VERSION doesn't match $PKG_FILE version $PKG_VERSION"
+              exit 1
             fi
+            echo "✓ Prerelease version validated: tag=$TAG_VERSION, package=$PKG_VERSION"
+          else
+            if [[ "$PKG_VERSION" != "$TAG_VERSION" ]]; then
+              echo "Error: Version $TAG_VERSION doesn't match $PKG_FILE version $PKG_VERSION"
+              exit 1
+            fi
+            echo "✓ Version validated: $PKG_VERSION"
           fi
 
   # Job 2: Build Node.js prebuilds (skip if using existing artifacts)
@@ -216,21 +255,31 @@ jobs:
       needs.detect-release.outputs.language == 'node' &&
       needs.detect-release.outputs.use_existing_artifacts != 'true'
     runs-on: ${{ matrix.os }}
+    # Linux builds on Debian 12 so the prebuild needs no newer glibc/libstdc++
+    # than the RTMS SDK itself (glibc 2.34); see main.yml build-nodejs-linux.
+    container: ${{ matrix.container }}
     strategy:
       matrix:
         include:
           - os: ubuntu-latest
             platform: linux
+            container: node:26-bookworm
           - os: macos-latest
             platform: darwin
+            container: ''
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        if: runner.os == 'macOS'
+        uses: actions/setup-node@v7
         with:
-          node-version: '24.x'
+          node-version: '26.x'
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: apt-get update -qq && apt-get install -y -qq cmake
 
       - name: Install Task (Linux)
         if: runner.os == 'Linux'
@@ -251,8 +300,12 @@ jobs:
       - name: Create prebuilds
         run: node scripts/prebuild.js --platform=${{ matrix.platform }}
 
+      - name: Check glibc/libstdc++ requirements (Linux)
+        if: runner.os == 'Linux'
+        run: node scripts/check-linux-abi.js prebuilds/@zoom/*-linux-x64.tar.gz
+
       - name: Upload prebuild artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: prebuilds-${{ matrix.platform }}
           path: prebuilds/@zoom/*.tar.gz
@@ -275,17 +328,17 @@ jobs:
             platform: darwin
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: '3.15'
 
       - name: Setup Node.js (for Task setup)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '24.x'
+          node-version: '26.x'
 
       - name: Install Task (Linux)
         if: runner.os == 'Linux'
@@ -301,13 +354,13 @@ jobs:
         run: task setup
 
       - name: Install cibuildwheel
-        run: pip install cibuildwheel
+        run: pip install cibuildwheel==4.3.5
 
       - name: Build wheels with cibuildwheel
         run: cibuildwheel --platform ${{ matrix.platform == 'darwin' && 'macos' || 'linux' }} --output-dir dist/py
 
       - name: Upload wheel artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.platform }}
           path: dist/py/*.whl
@@ -323,17 +376,20 @@ jobs:
       needs.detect-release.result == 'success' &&
       (needs.build-node-prebuilds.result == 'success' || needs.build-node-prebuilds.result == 'skipped')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write  # push js-v* tag, upload prebuilds to GitHub Releases
+      id-token: write  # npm Trusted Publishing (OIDC) + provenance
     environment:
       name: production  # Triggers manual approval
       url: https://www.npmjs.com/package/@zoom/rtms
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download all prebuild artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: prebuilds-*
           path: downloaded-prebuilds/
@@ -349,9 +405,9 @@ jobs:
           ls -la prebuilds/@zoom/
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '24.x'
+          node-version: '26.x'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Install dependencies
@@ -363,12 +419,13 @@ jobs:
           needs.detect-release.outputs.should_publish == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.detect-release.outputs.version }}
         run: |
-          TAG_NAME="js-v${{ needs.detect-release.outputs.version }}"
+          TAG_NAME="js-v$VERSION"
           echo "Creating tag: $TAG_NAME"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG_NAME" -m "Release Node.js v${{ needs.detect-release.outputs.version }}"
+          git tag -a "$TAG_NAME" -m "Release Node.js v$VERSION"
           git push origin "$TAG_NAME"
 
       - name: Upload prebuilds to GitHub Releases
@@ -385,8 +442,10 @@ jobs:
 
       - name: Dry-run npm publish
         if: needs.detect-release.outputs.should_publish != 'true'
+        env:
+          IS_PRERELEASE: ${{ needs.detect-release.outputs.is_prerelease }}
         run: |
-          if [[ "${{ needs.detect-release.outputs.is_prerelease }}" == "true" ]]; then
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
             echo "🧪 PRERELEASE DRY RUN: RC/alpha/beta tags run in dry-run mode for Node.js"
             echo "   (There is no test npm registry - use workflow_dispatch for manual testing)"
           else
@@ -408,17 +467,20 @@ jobs:
       needs.detect-release.result == 'success' &&
       (needs.build-python-wheels.result == 'success' || needs.build-python-wheels.result == 'skipped')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write  # push py-v* tag
+      id-token: write  # PyPI Trusted Publishing (OIDC)
     environment:
       name: production  # Triggers manual approval
       url: ${{ needs.detect-release.outputs.pypi_target == 'test' && 'https://test.pypi.org/project/rtms/' || 'https://pypi.org/project/rtms/' }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download all wheel artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: wheels-*
           path: dist/py/
@@ -430,9 +492,9 @@ jobs:
           ls -la dist/py/
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: '3.15'
 
       - name: Install twine (for validation)
         run: pip install twine
@@ -443,12 +505,13 @@ jobs:
           needs.detect-release.outputs.should_publish == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.detect-release.outputs.version }}
         run: |
-          TAG_NAME="py-v${{ needs.detect-release.outputs.version }}"
+          TAG_NAME="py-v$VERSION"
           echo "Creating tag: $TAG_NAME"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG_NAME" -m "Release Python v${{ needs.detect-release.outputs.version }}"
+          git tag -a "$TAG_NAME" -m "Release Python v$VERSION"
           git push origin "$TAG_NAME"
 
       - name: Dry-run twine check
@@ -491,21 +554,26 @@ jobs:
       needs.detect-release.outputs.should_publish == 'true' &&
       (needs.publish-node.result == 'success' || needs.publish-python.result == 'success')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write  # create GitHub Release
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine tag name
         id: tag
+        env:
+          LANGUAGE: ${{ needs.detect-release.outputs.language }}
+          VERSION: ${{ needs.detect-release.outputs.version }}
         run: |
-          if [[ "${{ needs.detect-release.outputs.language }}" == "node" ]]; then
-            echo "tag_name=js-v${{ needs.detect-release.outputs.version }}" >> $GITHUB_OUTPUT
+          if [[ "$LANGUAGE" == "node" ]]; then
+            echo "tag_name=js-v$VERSION" >> "$GITHUB_OUTPUT"
           else
-            echo "tag_name=py-v${{ needs.detect-release.outputs.version }}" >> $GITHUB_OUTPUT
+            echo "tag_name=py-v$VERSION" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag_name }}
           name: |

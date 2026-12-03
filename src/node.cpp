@@ -15,6 +15,8 @@ static Napi::Object buildMetadataObj(Napi::Env env, const rtms::Metadata& metada
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("userName", Napi::String::New(env, metadata.userName()));
     obj.Set("userId", Napi::Number::New(env, metadata.userId()));
+    // ZCC channel id; "" when not provided / unsupported.
+    obj.Set("channelId", Napi::String::New(env, metadata.channelId()));
     obj.Set("startTs", Napi::Number::New(env, static_cast<double>(metadata.startTs())));
     obj.Set("endTs", Napi::Number::New(env, static_cast<double>(metadata.endTs())));
 
@@ -24,6 +26,7 @@ static Napi::Object buildMetadataObj(Napi::Env env, const rtms::Metadata& metada
     aiObj.Set("timestamp", Napi::Number::New(env, static_cast<double>(aii.timestamp())));
     aiObj.Set("channelNum", Napi::Number::New(env, aii.channelNum()));
     aiObj.Set("sampleRate", Napi::Number::New(env, aii.sampleRate()));
+    aiObj.Set("voiceCloneConsent", Napi::Number::New(env, aii.voiceCloneConsent()));
 
     Napi::Array targets = Napi::Array::New(env, aii.targets().size());
     for (size_t i = 0; i < aii.targets().size(); ++i) {
@@ -33,11 +36,52 @@ static Napi::Object buildMetadataObj(Napi::Env env, const rtms::Metadata& metada
         tObj.Set("toneId", Napi::Number::New(env, t.toneId()));
         tObj.Set("voiceId", Napi::String::New(env, t.voiceId()));
         tObj.Set("engine", Napi::String::New(env, t.engine()));
+        const auto& ids = t.userIds();
+        Napi::Array idArr = Napi::Array::New(env, ids.size());
+        for (size_t j = 0; j < ids.size(); ++j) {
+            // uint32 user ids: Number represents all values exactly.
+            idArr.Set(static_cast<uint32_t>(j), Napi::Number::New(env, static_cast<double>(ids[j])));
+        }
+        tObj.Set("userIds", idArr);
         targets.Set(i, tObj);
     }
     aiObj.Set("targets", targets);
     obj.Set("aiInterpreter", aiObj);
     return obj;
+}
+
+// Reads an array of event ids. Non-number elements throw TypeError. Numbers
+// that are not 32-bit integers (NaN, fractions, out of range) are coerced to
+// Int32 and logged.
+static bool readEventIds(Napi::Env env, const Napi::Array& arr, std::vector<int>& out) {
+    out.clear();
+    out.reserve(arr.Length());
+    for (uint32_t i = 0; i < arr.Length(); i++) {
+        Napi::Value v = arr.Get(i);
+        if (!v.IsNumber()) {
+            Napi::TypeError::New(env, "Event types must be numbers (got " +
+                std::string(v.IsUndefined() ? "undefined" : v.IsNull() ? "null" : v.IsString() ? "string" : "non-number") +
+                " at index " + std::to_string(i) + "); check that the EVENT_* constant exists in this SDK version")
+                .ThrowAsJavaScriptException();
+            return false;
+        }
+        double d = v.As<Napi::Number>().DoubleValue();
+        int coerced = v.As<Napi::Number>().Int32Value();
+        if (d != static_cast<double>(coerced)) {
+            RTMS_LOG(Warn, "events", "", "event id " << d << " at index " << i
+                     << " is not a 32-bit integer; coerced to " << coerced);
+        }
+        out.push_back(coerced);
+    }
+    return true;
+}
+
+static Napi::Value intVectorToArray(Napi::Env env, const std::vector<int>& values) {
+    Napi::Array arr = Napi::Array::New(env, values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        arr.Set(static_cast<uint32_t>(i), Napi::Number::New(env, values[i]));
+    }
+    return arr;
 }
 
 class NodeClient : public Napi::ObjectWrap<NodeClient> {
@@ -59,6 +103,20 @@ private:
     Napi::Value enableVideo(const Napi::CallbackInfo& info);
     Napi::Value enableAudio(const Napi::CallbackInfo& info);
     Napi::Value enableTranscript(const Napi::CallbackInfo& info);
+    Napi::Value enableDeskshare(const Napi::CallbackInfo& info);
+    Napi::Value enableChat(const Napi::CallbackInfo& info);
+
+    Napi::Value setTransportProtocol(const Napi::CallbackInfo& info);
+    Napi::Value setMessageFormat(const Napi::CallbackInfo& info);
+    Napi::Value setApplicationLayerEncryption(const Napi::CallbackInfo& info);
+    Napi::Value getSubscribedEvents(const Napi::CallbackInfo& info);
+    Napi::Value getPendingEvents(const Napi::CallbackInfo& info);
+    Napi::Value getFailedSubscriptions(const Napi::CallbackInfo& info);
+
+    // Release every TSFN. Each TSFN holds a strong reference to its JS
+    // callback (which typically closes over the JS Client), so keeping them
+    // after release() would pin the client and its uv handles forever.
+    void releaseCallbacks();
 
     Napi::Value setDeskshareParams(const Napi::CallbackInfo& info);
     Napi::Value setAudioParams(const Napi::CallbackInfo& info);
@@ -73,6 +131,7 @@ private:
     Napi::Value setOnAudioData(const Napi::CallbackInfo& info);
     Napi::Value setOnVideoData(const Napi::CallbackInfo& info);
     Napi::Value setOnTranscriptData(const Napi::CallbackInfo& info);
+    Napi::Value setOnChatData(const Napi::CallbackInfo& info);
     Napi::Value setOnLeave(const Napi::CallbackInfo& info);
     Napi::Value setOnEventEx(const Napi::CallbackInfo& info);
 
@@ -91,6 +150,7 @@ private:
     Napi::ThreadSafeFunction tsfn_audio_data_;
     Napi::ThreadSafeFunction tsfn_video_data_;
     Napi::ThreadSafeFunction tsfn_transcript_data_;
+    Napi::ThreadSafeFunction tsfn_chat_data_;
     Napi::ThreadSafeFunction tsfn_leave_;
     Napi::ThreadSafeFunction tsfn_event_ex_;
     Napi::ThreadSafeFunction tsfn_participant_video_;
@@ -110,12 +170,34 @@ Napi::Value NodeClient::poll(const Napi::CallbackInfo& info) {
     }
 }
 
+void NodeClient::releaseCallbacks() {
+    auto drop = [](Napi::ThreadSafeFunction& tsfn) {
+        if (tsfn) {
+            tsfn.Release();   // already-queued calls are still delivered
+            tsfn = Napi::ThreadSafeFunction();
+        }
+    };
+    drop(tsfn_join_confirm_);
+    drop(tsfn_session_update_);
+    drop(tsfn_user_update_);
+    drop(tsfn_ds_data_);
+    drop(tsfn_audio_data_);
+    drop(tsfn_video_data_);
+    drop(tsfn_transcript_data_);
+    drop(tsfn_chat_data_);
+    drop(tsfn_leave_);
+    drop(tsfn_event_ex_);
+    drop(tsfn_participant_video_);
+    drop(tsfn_video_subscribed_);
+}
+
 Napi::Value NodeClient::release(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
 
     try {
-        client_->release();
+        client_->release();   // SDK handle freed: no further SDK callbacks
+        releaseCallbacks();
         return Napi::Boolean::New(env, true);
     } catch (const rtms::Exception& e) {
         Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
@@ -585,6 +667,38 @@ Napi::Value NodeClient::setOnTranscriptData(const Napi::CallbackInfo& info) {
     return Napi::Boolean::New(env, true);
 }
 
+Napi::Value NodeClient::setOnChatData(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::HandleScope scope(env);
+
+    if (info.Length() < 1 || !info[0].IsFunction()) {
+        Napi::TypeError::New(env, "Function argument expected").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    Napi::Function callback = info[0].As<Napi::Function>();
+
+    if (tsfn_chat_data_) {
+        tsfn_chat_data_.Release();
+    }
+
+    tsfn_chat_data_ = Napi::ThreadSafeFunction::New(
+        env, callback, "ChatDataCallback", 0, 1
+    );
+
+    bool supported = client_->setOnChatData([this](const vector<uint8_t>& data, uint64_t timestamp, const rtms::Metadata& metadata) {
+        auto callback = [data, timestamp, metadata]
+                       (Napi::Env env, Napi::Function jsCallback) {
+            Napi::Buffer<uint8_t> buffer = Napi::Buffer<uint8_t>::Copy(env, data.data(), data.size());
+            jsCallback.Call({buffer, Napi::Number::New(env, data.size()), Napi::Number::New(env, timestamp), buildMetadataObj(env, metadata)});
+        };
+        tsfn_chat_data_.BlockingCall(callback);
+    });
+
+    // false = this platform's RTMS SDK does not deliver chat (warning logged)
+    return Napi::Boolean::New(env, supported);
+}
+
 Napi::Value NodeClient::setOnLeave(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
@@ -652,10 +766,9 @@ Napi::Value NodeClient::subscribeEvent(const Napi::CallbackInfo& info) {
         return env.Null();
     }
 
-    Napi::Array arr = info[0].As<Napi::Array>();
     std::vector<int> events;
-    for (uint32_t i = 0; i < arr.Length(); i++) {
-        events.push_back(arr.Get(i).As<Napi::Number>().Int32Value());
+    if (!readEventIds(env, info[0].As<Napi::Array>(), events)) {
+        return env.Null();
     }
 
     try {
@@ -676,10 +789,9 @@ Napi::Value NodeClient::unsubscribeEvent(const Napi::CallbackInfo& info) {
         return env.Null();
     }
 
-    Napi::Array arr = info[0].As<Napi::Array>();
     std::vector<int> events;
-    for (uint32_t i = 0; i < arr.Length(); i++) {
-        events.push_back(arr.Get(i).As<Napi::Number>().Int32Value());
+    if (!readEventIds(env, info[0].As<Napi::Array>(), events)) {
+        return env.Null();
     }
 
     try {
@@ -823,6 +935,95 @@ Napi::Value NodeClient::enableTranscript(const Napi::CallbackInfo& info) {
     return Napi::Boolean::New(env, true);
 }
 
+Napi::Value NodeClient::enableDeskshare(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::HandleScope scope(env);
+
+    if (info.Length() < 1 || !info[0].IsBoolean()) {
+        Napi::TypeError::New(env, "Boolean argument expected").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    client_->enableDeskshare(info[0].As<Napi::Boolean>().Value());
+    return Napi::Boolean::New(env, true);
+}
+
+Napi::Value NodeClient::enableChat(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::HandleScope scope(env);
+
+    if (info.Length() < 1 || !info[0].IsBoolean()) {
+        Napi::TypeError::New(env, "Boolean argument expected").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    client_->enableChat(info[0].As<Napi::Boolean>().Value());
+    return Napi::Boolean::New(env, rtms::Client::sdkSupportsChat());
+}
+
+Napi::Value NodeClient::setTransportProtocol(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::HandleScope scope(env);
+
+    if (info.Length() < 1 || !info[0].IsNumber()) {
+        Napi::TypeError::New(env, "TransportProtocol value expected (e.g. rtms.TransportProtocol.SRT)").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    try {
+        client_->setTransportProtocol(info[0].As<Napi::Number>().Int32Value());
+    } catch (const rtms::Exception& e) {
+        Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    return Napi::Boolean::New(env, true);
+}
+
+Napi::Value NodeClient::setMessageFormat(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::HandleScope scope(env);
+
+    if (info.Length() < 1 || !info[0].IsNumber()) {
+        Napi::TypeError::New(env, "MessageFormat value expected (e.g. rtms.MessageFormat.PROTOBUF)").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    try {
+        client_->setMessageFormat(info[0].As<Napi::Number>().Int32Value());
+    } catch (const rtms::Exception& e) {
+        Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    return Napi::Boolean::New(env, true);
+}
+
+Napi::Value NodeClient::setApplicationLayerEncryption(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::HandleScope scope(env);
+
+    if (info.Length() < 1 || !info[0].IsBoolean()) {
+        Napi::TypeError::New(env, "Boolean argument expected").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    try {
+        client_->setApplicationLayerEncryption(info[0].As<Napi::Boolean>().Value());
+    } catch (const rtms::Exception& e) {
+        Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    return Napi::Boolean::New(env, true);
+}
+
+Napi::Value NodeClient::getSubscribedEvents(const Napi::CallbackInfo& info) {
+    return intVectorToArray(info.Env(), client_->subscribedEvents());
+}
+
+Napi::Value NodeClient::getPendingEvents(const Napi::CallbackInfo& info) {
+    return intVectorToArray(info.Env(), client_->pendingEvents());
+}
+
+Napi::Value NodeClient::getFailedSubscriptions(const Napi::CallbackInfo& info) {
+    return intVectorToArray(info.Env(), client_->failedSubscriptions());
+}
+
 NodeClient::NodeClient(const Napi::CallbackInfo& info)
     : Napi::ObjectWrap<NodeClient>(info) {
     Napi::Env env = info.Env();
@@ -836,14 +1037,7 @@ NodeClient::NodeClient(const Napi::CallbackInfo& info)
 }
 
 NodeClient::~NodeClient() {
-    if (tsfn_join_confirm_) tsfn_join_confirm_.Release();
-    if (tsfn_session_update_) tsfn_session_update_.Release();
-    if (tsfn_user_update_) tsfn_user_update_.Release();
-    if (tsfn_audio_data_) tsfn_audio_data_.Release();
-    if (tsfn_video_data_) tsfn_video_data_.Release();
-    if (tsfn_transcript_data_) tsfn_transcript_data_.Release();
-    if (tsfn_leave_) tsfn_leave_.Release();
-    if (tsfn_event_ex_) tsfn_event_ex_.Release();
+    releaseCallbacks();
 }
 
 Napi::Value NodeClient::initialize(const Napi::CallbackInfo& info) {
@@ -933,6 +1127,14 @@ Napi::Object NodeClient::init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("enableAudio", &NodeClient::enableAudio),
         InstanceMethod("enableVideo", &NodeClient::enableVideo),
         InstanceMethod("enableTranscript", &NodeClient::enableTranscript),
+        InstanceMethod("enableDeskshare", &NodeClient::enableDeskshare),
+        InstanceMethod("enableChat", &NodeClient::enableChat),
+        InstanceMethod("setTransportProtocol", &NodeClient::setTransportProtocol),
+        InstanceMethod("setMessageFormat", &NodeClient::setMessageFormat),
+        InstanceMethod("setApplicationLayerEncryption", &NodeClient::setApplicationLayerEncryption),
+        InstanceMethod("getSubscribedEvents", &NodeClient::getSubscribedEvents),
+        InstanceMethod("getPendingEvents", &NodeClient::getPendingEvents),
+        InstanceMethod("getFailedSubscriptions", &NodeClient::getFailedSubscriptions),
         InstanceMethod("setDeskshareParams", &NodeClient::setDeskshareParams),
         InstanceMethod("setAudioParams", &NodeClient::setAudioParams),
         InstanceMethod("setVideoParams", &NodeClient::setVideoParams),
@@ -945,6 +1147,7 @@ Napi::Object NodeClient::init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("onAudioData", &NodeClient::setOnAudioData),
         InstanceMethod("onVideoData", &NodeClient::setOnVideoData),
         InstanceMethod("onTranscriptData", &NodeClient::setOnTranscriptData),
+        InstanceMethod("onChatData", &NodeClient::setOnChatData),
         InstanceMethod("onLeave", &NodeClient::setOnLeave),
         InstanceMethod("onEventEx", &NodeClient::setOnEventEx),
         InstanceMethod("subscribeEvent", &NodeClient::subscribeEvent),
@@ -994,6 +1197,12 @@ Napi::Object NodeClient::init(Napi::Env env, Napi::Object exports) {
     exports.Set(Napi::String::New(env, "EVENT_USER_END"),                     Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_END));
     exports.Set(Napi::String::New(env, "EVENT_USER_HOLD"),                    Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_HOLD));
     exports.Set(Napi::String::New(env, "EVENT_USER_UNHOLD"),                  Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_UNHOLD));
+    // Meeting private chat group events
+    exports.Set(Napi::String::New(env, "EVENT_CHAT_GROUP_CREATE"),               Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_CREATE));
+    exports.Set(Napi::String::New(env, "EVENT_CHAT_GROUP_DELETE"),               Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_DELETE));
+    exports.Set(Napi::String::New(env, "EVENT_CHAT_GROUP_MEMBERS_ADD"),          Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_MEMBERS_ADD));
+    exports.Set(Napi::String::New(env, "EVENT_CHAT_GROUP_MEMBERS_DELETE"),       Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_MEMBERS_DELETE));
+    exports.Set(Napi::String::New(env, "EVENT_CHAT_GROUP_MEMBER_STATUS_UPDATE"), Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_MEMBER_STATUS_UPDATE));
 
     exports.Set(Napi::String::New(env, "RTMS_SDK_FAILURE"), Napi::Number::New(env, RTMS_SDK_FAILURE));
     exports.Set(Napi::String::New(env, "RTMS_SDK_OK"), Napi::Number::New(env, RTMS_SDK_OK));
@@ -1137,7 +1346,147 @@ Napi::Object NodeClient::init(Napi::Env env, Napi::Object exports) {
     eventType.Set("USER_END",                     Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_END));
     eventType.Set("USER_HOLD",                    Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_HOLD));
     eventType.Set("USER_UNHOLD",                  Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_UNHOLD));
+    // Meeting private chat group events. Values 10-13 overlap the
+    // ZCC USER_* entries above: event types are only unique within a product.
+    eventType.Set("CHAT_GROUP_CREATE",               Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_CREATE));
+    eventType.Set("CHAT_GROUP_DELETE",               Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_DELETE));
+    eventType.Set("CHAT_GROUP_MEMBERS_ADD",          Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_MEMBERS_ADD));
+    eventType.Set("CHAT_GROUP_MEMBERS_DELETE",       Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_MEMBERS_DELETE));
+    eventType.Set("CHAT_GROUP_MEMBER_STATUS_UPDATE", Napi::Number::New(env, (int)rtms::EVENT_TYPE::CHAT_GROUP_MEMBER_STATUS_UPDATE));
     exports.Set("EventType", eventType);
+
+    // ZCC voice event types (complete set)
+    Napi::Object zccVoiceEventType = Napi::Object::New(env);
+    zccVoiceEventType.Set("UNDEFINED"                      , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::UNDEFINED));
+    zccVoiceEventType.Set("CONSUMER_ANSWERED"              , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::CONSUMER_ANSWERED));
+    zccVoiceEventType.Set("CONSUMER_END"                   , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::CONSUMER_END));
+    zccVoiceEventType.Set("USER_ANSWERED"                  , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_ANSWERED));
+    zccVoiceEventType.Set("USER_END"                       , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_END));
+    zccVoiceEventType.Set("USER_HOLD"                      , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_HOLD));
+    zccVoiceEventType.Set("USER_UNHOLD"                    , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::USER_UNHOLD));
+    zccVoiceEventType.Set("MONITOR_STARTED"                , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::MONITOR_STARTED));
+    zccVoiceEventType.Set("MONITOR_TRANSITIONED"           , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::MONITOR_TRANSITIONED));
+    zccVoiceEventType.Set("MONITOR_ENDED"                  , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::MONITOR_ENDED));
+    zccVoiceEventType.Set("TAKEOVER_STARTED"               , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::TAKEOVER_STARTED));
+    zccVoiceEventType.Set("TRANSFER_INITIATED"             , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::TRANSFER_INITIATED));
+    zccVoiceEventType.Set("TRANSFER_CANCELED"              , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::TRANSFER_CANCELED));
+    zccVoiceEventType.Set("TRANSFER_ACCEPTED"              , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::TRANSFER_ACCEPTED));
+    zccVoiceEventType.Set("TRANSFER_COMPLETED"             , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::TRANSFER_COMPLETED));
+    zccVoiceEventType.Set("TRANSFER_REJECTED"              , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::TRANSFER_REJECTED));
+    zccVoiceEventType.Set("TRANSFER_TIMEOUT"               , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::TRANSFER_TIMEOUT));
+    zccVoiceEventType.Set("CONFERENCE_CANCELED"            , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::CONFERENCE_CANCELED));
+    zccVoiceEventType.Set("CONFERENCE_PARTICIPANT_CANCELED", Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::CONFERENCE_PARTICIPANT_CANCELED));
+    zccVoiceEventType.Set("CONFERENCE_PARTICIPANT_INVITED" , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::CONFERENCE_PARTICIPANT_INVITED));
+    zccVoiceEventType.Set("CONFERENCE_PARTICIPANT_REJECTED", Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::CONFERENCE_PARTICIPANT_REJECTED));
+    zccVoiceEventType.Set("CONFERENCE_PARTICIPANT_TIMEOUT" , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::CONFERENCE_PARTICIPANT_TIMEOUT));
+    zccVoiceEventType.Set("CONFERENCE_PARTICIPANT_LEFT"    , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::CONFERENCE_PARTICIPANT_LEFT));
+    zccVoiceEventType.Set("FLOW_ENTER"                     , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::FLOW_ENTER));
+    zccVoiceEventType.Set("FLOW_EXIT"                      , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::FLOW_EXIT));
+    zccVoiceEventType.Set("DTMF_STARTED"                   , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::DTMF_STARTED));
+    zccVoiceEventType.Set("DTMF_ENDED"                     , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::DTMF_ENDED));
+    zccVoiceEventType.Set("QUEUE_WAITING"                  , Napi::Number::New(env, (int)rtms::ZCC_VOICE_EVENT_TYPE::QUEUE_WAITING));
+    exports.Set("ZccVoiceEventType", zccVoiceEventType);
+
+    // Globally unique event codes
+    Napi::Object eventCode = Napi::Object::New(env);
+    eventCode.Set("UNDEFINED"                                  , Napi::Number::New(env, (int)rtms::EVENT_CODE::UNDEFINED));
+    eventCode.Set("FIRST_PACKET_TIMESTAMP"                     , Napi::Number::New(env, (int)rtms::EVENT_CODE::FIRST_PACKET_TIMESTAMP));
+    eventCode.Set("MEDIA_CONNECTION_INTERRUPTED"               , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEDIA_CONNECTION_INTERRUPTED));
+    eventCode.Set("VIDEO_SUBSCRIPTION_TERMINATED_BY_USER_LEAVE", Napi::Number::New(env, (int)rtms::EVENT_CODE::VIDEO_SUBSCRIPTION_TERMINATED_BY_USER_LEAVE));
+    eventCode.Set("MEDIA_DATA_USER_INFO"                       , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEDIA_DATA_USER_INFO));
+    eventCode.Set("MEETING_ACTIVE_SPEAKER_CHANGE"              , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEETING_ACTIVE_SPEAKER_CHANGE));
+    eventCode.Set("MEETING_PARTICIPANT_JOIN"                   , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEETING_PARTICIPANT_JOIN));
+    eventCode.Set("MEETING_PARTICIPANT_LEAVE"                  , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEETING_PARTICIPANT_LEAVE));
+    eventCode.Set("MEETING_SHARING_START"                      , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEETING_SHARING_START));
+    eventCode.Set("MEETING_SHARING_STOP"                       , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEETING_SHARING_STOP));
+    eventCode.Set("MEETING_PARTICIPANT_VIDEO_ON"               , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEETING_PARTICIPANT_VIDEO_ON));
+    eventCode.Set("MEETING_PARTICIPANT_VIDEO_OFF"              , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEETING_PARTICIPANT_VIDEO_OFF));
+    eventCode.Set("MEETING_CHAT_GROUP_CREATE"                  , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEETING_CHAT_GROUP_CREATE));
+    eventCode.Set("MEETING_CHAT_GROUP_DELETE"                  , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEETING_CHAT_GROUP_DELETE));
+    eventCode.Set("MEETING_CHAT_GROUP_MEMBERS_ADD"             , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEETING_CHAT_GROUP_MEMBERS_ADD));
+    eventCode.Set("MEETING_CHAT_GROUP_MEMBERS_DELETE"          , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEETING_CHAT_GROUP_MEMBERS_DELETE));
+    eventCode.Set("MEETING_CHAT_GROUP_MEMBER_STATUS_UPDATE"    , Napi::Number::New(env, (int)rtms::EVENT_CODE::MEETING_CHAT_GROUP_MEMBER_STATUS_UPDATE));
+    eventCode.Set("ZCC_VOICE_CONSUMER_ANSWERED"                , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_CONSUMER_ANSWERED));
+    eventCode.Set("ZCC_VOICE_CONSUMER_END"                     , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_CONSUMER_END));
+    eventCode.Set("ZCC_VOICE_USER_ANSWERED"                    , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_USER_ANSWERED));
+    eventCode.Set("ZCC_VOICE_USER_END"                         , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_USER_END));
+    eventCode.Set("ZCC_VOICE_USER_HOLD"                        , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_USER_HOLD));
+    eventCode.Set("ZCC_VOICE_USER_UNHOLD"                      , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_USER_UNHOLD));
+    eventCode.Set("ZCC_VOICE_MONITOR_STARTED"                  , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_MONITOR_STARTED));
+    eventCode.Set("ZCC_VOICE_MONITOR_TRANSITIONED"             , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_MONITOR_TRANSITIONED));
+    eventCode.Set("ZCC_VOICE_MONITOR_ENDED"                    , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_MONITOR_ENDED));
+    eventCode.Set("ZCC_VOICE_TAKEOVER_STARTED"                 , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_TAKEOVER_STARTED));
+    eventCode.Set("ZCC_VOICE_TRANSFER_INITIATED"               , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_TRANSFER_INITIATED));
+    eventCode.Set("ZCC_VOICE_TRANSFER_CANCELED"                , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_TRANSFER_CANCELED));
+    eventCode.Set("ZCC_VOICE_TRANSFER_ACCEPTED"                , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_TRANSFER_ACCEPTED));
+    eventCode.Set("ZCC_VOICE_TRANSFER_COMPLETED"               , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_TRANSFER_COMPLETED));
+    eventCode.Set("ZCC_VOICE_TRANSFER_REJECTED"                , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_TRANSFER_REJECTED));
+    eventCode.Set("ZCC_VOICE_TRANSFER_TIMEOUT"                 , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_TRANSFER_TIMEOUT));
+    eventCode.Set("ZCC_VOICE_CONFERENCE_CANCELED"              , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_CONFERENCE_CANCELED));
+    eventCode.Set("ZCC_VOICE_CONFERENCE_PARTICIPANT_CANCELED"  , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_CANCELED));
+    eventCode.Set("ZCC_VOICE_CONFERENCE_PARTICIPANT_INVITED"   , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_INVITED));
+    eventCode.Set("ZCC_VOICE_CONFERENCE_PARTICIPANT_REJECTED"  , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_REJECTED));
+    eventCode.Set("ZCC_VOICE_CONFERENCE_PARTICIPANT_TIMEOUT"   , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_TIMEOUT));
+    eventCode.Set("ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT"      , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT));
+    eventCode.Set("ZCC_VOICE_FLOW_ENTER"                       , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_FLOW_ENTER));
+    eventCode.Set("ZCC_VOICE_FLOW_EXIT"                        , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_FLOW_EXIT));
+    eventCode.Set("ZCC_VOICE_DTMF_STARTED"                     , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_DTMF_STARTED));
+    eventCode.Set("ZCC_VOICE_DTMF_ENDED"                       , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_DTMF_ENDED));
+    eventCode.Set("ZCC_VOICE_QUEUE_WAITING"                    , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZCC_VOICE_QUEUE_WAITING));
+    eventCode.Set("ZP_CALL_INFO_UPDATED"                       , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZP_CALL_INFO_UPDATED));
+    eventCode.Set("ZP_CALL_HOLD"                               , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZP_CALL_HOLD));
+    eventCode.Set("ZP_CALL_RESUME"                             , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZP_CALL_RESUME));
+    eventCode.Set("ZP_CALL_TRANSFER_COMPLETED"                 , Napi::Number::New(env, (int)rtms::EVENT_CODE::ZP_CALL_TRANSFER_COMPLETED));
+    exports.Set("EventCode", eventCode);
+
+    // Connection options (set_option)
+    Napi::Object transportProtocol = Napi::Object::New(env);
+    transportProtocol.Set("WEBSOCKET", Napi::Number::New(env, (int)rtms::TRANSPORT_PROTOCOL::WEBSOCKET));
+    transportProtocol.Set("SRT",       Napi::Number::New(env, (int)rtms::TRANSPORT_PROTOCOL::SRT));
+    exports.Set("TransportProtocol", transportProtocol);
+
+    Napi::Object messageFormat = Napi::Object::New(env);
+    messageFormat.Set("JSON",     Napi::Number::New(env, (int)rtms::MESSAGE_FORMAT::JSON));
+    messageFormat.Set("PROTOBUF", Napi::Number::New(env, (int)rtms::MESSAGE_FORMAT::PROTOBUF));
+    exports.Set("MessageFormat", messageFormat);
+
+    // Capabilities of the RTMS SDK this module was built against (1 = supported)
+    Napi::Object sdkFeatures = Napi::Object::New(env);
+    sdkFeatures.Set("SET_OPTION", Napi::Number::New(env, rtms::Client::sdkSupportsOptions() ? 1 : 0));
+    sdkFeatures.Set("SRT",        Napi::Number::New(env, rtms::Client::sdkSupportsOptions() ? 1 : 0));
+    sdkFeatures.Set("PROTOBUF",   Napi::Number::New(env, rtms::Client::sdkSupportsOptions() ? 1 : 0));
+    sdkFeatures.Set("CHAT",       Napi::Number::New(env, rtms::Client::sdkSupportsChat() ? 1 : 0));
+    sdkFeatures.Set("CHANNEL_ID", Napi::Number::New(env, rtms::Client::sdkSupportsChannelId() ? 1 : 0));
+    exports.Set("SdkFeatures", sdkFeatures);
+    exports.Set("SDK_PLATFORM", Napi::String::New(env, rtms::Client::platformName()));
+
+    // Core log plumbing (used by index.ts Logger; not part of the public API)
+    exports.Set("_setLogLevel", Napi::Function::New(env, [](const Napi::CallbackInfo& info) -> Napi::Value {
+        if (info.Length() > 0 && info[0].IsNumber()) {
+            rtms::log::setLevel(static_cast<rtms::log::Level>(info[0].As<Napi::Number>().Int32Value()));
+        }
+        return Napi::Number::New(info.Env(), static_cast<int>(rtms::log::level()));
+    }));
+    exports.Set("_attachLogQueue", Napi::Function::New(env, [](const Napi::CallbackInfo& info) -> Napi::Value {
+        rtms::log::setSink(rtms::log::Sink::Queue);
+        return Napi::Boolean::New(info.Env(), rtms::log::sink() == rtms::log::Sink::Queue);
+    }));
+    exports.Set("_drainLogs", Napi::Function::New(env, [](const Napi::CallbackInfo& info) -> Napi::Value {
+        Napi::Env env = info.Env();
+        auto records = rtms::log::drain();
+        Napi::Array arr = Napi::Array::New(env, records.size());
+        for (size_t i = 0; i < records.size(); ++i) {
+            const auto& r = records[i];
+            Napi::Object o = Napi::Object::New(env);
+            o.Set("timestamp", Napi::Number::New(env, static_cast<double>(r.timestamp_ms)));
+            o.Set("level", Napi::Number::New(env, static_cast<int>(r.level)));
+            o.Set("component", Napi::String::New(env, r.component));
+            o.Set("message", Napi::String::New(env, r.message));
+            o.Set("streamId", Napi::String::New(env, r.stream_id));
+            arr.Set(static_cast<uint32_t>(i), o);
+        }
+        return arr;
+    }));
 
     // Message Type (MESSAGE_TYPE) — complete set of 30 values
     Napi::Object messageType = Napi::Object::New(env);

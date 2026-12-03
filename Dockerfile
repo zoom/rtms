@@ -26,11 +26,13 @@ RUN apt update && apt install -y \
     libxmlsec1-dev \
     libffi-dev \
     liblzma-dev \
+    file \
+    libzstd-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Install nvm (Node Version Manager) and Node.js
 ENV NVM_DIR="/root/.nvm"
-ENV NODE_VERSION="24"
+ENV NODE_VERSION="26"
 ENV PATH="/usr/local/node/bin:$PATH"
 
 RUN if [ "$TARGET" = "js" ] || [ "$TARGET" = "all" ]; then \
@@ -47,7 +49,7 @@ RUN if [ "$TARGET" = "js" ] || [ "$TARGET" = "all" ]; then \
 
 # Install pyenv (Python Version Manager)
 ENV PYENV_ROOT="/root/.pyenv"
-ENV PYTHON_VERSION="3.13"
+ENV PYTHON_VERSION="3.15"
 ENV PATH="$PYENV_ROOT/shims:$PYENV_ROOT/bin:$PATH"
 RUN if [ "$TARGET" = "py" ] || [ "$TARGET" = "all" ]; then \
         echo "Installing pyenv version..." \ 

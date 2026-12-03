@@ -3,7 +3,7 @@ Zoom RTMS SDK - Python Type Stubs
 Real-Time Media Streaming SDK for Python
 """
 
-from typing import Callable, Dict, Any, Optional, List, Literal, TypedDict
+from typing import Callable, Dict, Any, Optional, List, Literal, Mapping, TypedDict, Union
 from concurrent.futures import Executor
 from typing import Awaitable, Coroutine
 
@@ -45,6 +45,17 @@ class AiTargetLanguage:
     def voiceId(self) -> str: ...
     @property
     def engine(self) -> str: ...
+    @property
+    def userIds(self) -> list[int]:
+        """Participant user ids this target applies to (empty when not provided). Unsigned 32-bit."""
+        ...
+    # snake_case aliases
+    @property
+    def tone_id(self) -> int: ...
+    @property
+    def voice_id(self) -> str: ...
+    @property
+    def user_ids(self) -> list[int]: ...
 
 class AiInterpreter:
     """AI interpreter metadata attached to an audio stream"""
@@ -57,20 +68,55 @@ class AiInterpreter:
     @property
     def sampleRate(self) -> int: ...
     @property
+    def voiceCloneConsent(self) -> int:
+        """Voice-clone consent flag (0 when not provided)"""
+        ...
+    @property
     def targets(self) -> list[AiTargetLanguage]: ...
+    # snake_case aliases
+    @property
+    def channel_num(self) -> int: ...
+    @property
+    def sample_rate(self) -> int: ...
+    @property
+    def voice_clone_consent(self) -> int: ...
 
 class Metadata:
     """Metadata about a participant in a Zoom meeting"""
     @property
-    def userName(self) -> str: ...
+    def userName(self) -> str:
+        """Display name ("" when not provided, e.g. for ZCC audio/transcript)"""
+        ...
     @property
     def userId(self) -> int: ...
     @property
-    def startTs(self) -> int: ...
+    def channelId(self) -> str:
+        """ZCC channel id. ZCC audio/transcript carry no user id:
+        attribute speech by channelId. "" when not provided or unsupported."""
+        ...
     @property
-    def endTs(self) -> int: ...
+    def startTs(self) -> int:
+        """Start timestamp in ms (for transcripts: start of the utterance)"""
+        ...
+    @property
+    def endTs(self) -> int:
+        """End timestamp in ms (for transcripts: end of the utterance)"""
+        ...
     @property
     def aiInterpreter(self) -> AiInterpreter: ...
+    # snake_case aliases
+    @property
+    def user_name(self) -> str: ...
+    @property
+    def user_id(self) -> int: ...
+    @property
+    def channel_id(self) -> str: ...
+    @property
+    def start_ts(self) -> int: ...
+    @property
+    def end_ts(self) -> int: ...
+    @property
+    def ai_interpreter(self) -> AiInterpreter: ...
 
 # ============================================================================
 # Parameter Classes
@@ -203,6 +249,51 @@ class DeskshareParams:
     @fps.setter
     def fps(self, value: int) -> None: ...
 
+    @property
+    def data_opt(self) -> int:
+        """Accepted for symmetry with VideoParams but not sent to the SDK:
+        deskshare has no data option, so setting it has no effect."""
+        ...
+    @data_opt.setter
+    def data_opt(self, value: int) -> None: ...
+
+class TranscriptParams:
+    """Transcript streaming parameters (see Client.set_transcript_params)"""
+    def __init__(self) -> None: ...
+
+    @property
+    def content_type(self) -> int:
+        """Content type (default TEXT, 5)."""
+        ...
+    @content_type.setter
+    def content_type(self, value: int) -> None: ...
+    @property
+    def contentType(self) -> int: ...
+    @contentType.setter
+    def contentType(self, value: int) -> None: ...
+
+    @property
+    def src_language(self) -> int:
+        """Source language (TranscriptLanguage); -1 (NONE) lets the server auto-detect."""
+        ...
+    @src_language.setter
+    def src_language(self, value: int) -> None: ...
+    @property
+    def srcLanguage(self) -> int: ...
+    @srcLanguage.setter
+    def srcLanguage(self, value: int) -> None: ...
+
+    @property
+    def enable_lid(self) -> bool:
+        """Enable language identification (default True)."""
+        ...
+    @enable_lid.setter
+    def enable_lid(self, value: bool) -> None: ...
+    @property
+    def enableLid(self) -> bool: ...
+    @enableLid.setter
+    def enableLid(self, value: bool) -> None: ...
+
 # ============================================================================
 # Callback Types
 # ============================================================================
@@ -273,7 +364,10 @@ class EventLoop:
 
 class EventLoopPool:
     """
-    A pool of EventLoop threads for distributing clients across N SDK I/O threads.
+    A pool of EventLoops for distributing clients across N loops.
+
+    run() and run_async() drive every loop on one thread: the C SDK only works
+    on the thread that initialized it. Use executor= for parallel callbacks.
 
     Example::
 
@@ -306,7 +400,7 @@ class EventLoopPool:
         ...
 
     def run(self, stop_on_empty: bool = False) -> None:
-        """Run all loops. Starts N-1 as background threads, runs last on current thread."""
+        """Run all loops on the current thread (blocking)."""
         ...
 
     async def run_async(self, stop_on_empty: bool = False) -> None:
@@ -370,6 +464,34 @@ class Client:
     def release(self) -> None:
         """Release client resources"""
         ...
+
+    def alloc(self) -> None:
+        """Allocate the C SDK handle. Called by the owning EventLoop's thread;
+        applications normally never call it directly."""
+        ...
+
+    def is_allocated(self) -> bool:
+        """True once alloc() has created the C SDK handle."""
+        ...
+
+    def subscribe_video(self, user_id: int, subscribe: bool) -> None:
+        """Subscribe to (or unsubscribe from) one participant's video.
+
+        Use with VideoParams.dataOpt = DataOption.VIDEO_SINGLE_INDIVIDUAL_STREAM.
+        The result arrives via on_video_subscribed().
+        """
+        ...
+    def subscribeVideo(self, user_id: int, subscribe: bool) -> None: ...
+
+    def on_participant_video(self, callback: Callable[[List[int], bool], None]) -> None:
+        """Register a callback for participant video on/off: (user_ids, is_on)."""
+        ...
+    def onParticipantVideo(self, callback: Callable[[List[int], bool], None]) -> None: ...
+
+    def on_video_subscribed(self, callback: Callable[[int, int, str], None]) -> None:
+        """Register a callback for subscribe_video() results: (user_id, status, error)."""
+        ...
+    def onVideoSubscribed(self, callback: Callable[[int, int, str], None]) -> None: ...
 
     def leave(self) -> bool:
         """Leave the RTMS session"""
@@ -447,11 +569,63 @@ class Client:
         ...
 
     def set_proxy(self, proxy_type: str, proxy_url: str) -> None:
-        """Configure a proxy for SDK connections"""
+        """Configure a proxy for SDK connections (cannot be combined with SRT transport)"""
         ...
     def setProxy(self, proxy_type: str, proxy_url: str) -> None:
         """Configure a proxy for SDK connections (legacy camelCase alias)"""
         ...
+
+    def set_transport_protocol(self, protocol: int) -> None:
+        """
+        Select the media transport (TransportProtocol.WEBSOCKET default, or SRT). Call before join().
+
+        Raises:
+            RTMSException: invalid value; SRT when SDK_FEATURES['SRT'] == 0 ("not supported
+                by the RTMS SDK on this platform"); SRT combined with set_proxy(); after join().
+        """
+        ...
+    def setTransportProtocol(self, protocol: int) -> None:
+        """Select the media transport (camelCase alias)"""
+        ...
+
+    def set_message_format(self, format: int) -> None:
+        """
+        Select the SDK <-> server message format (MessageFormat.JSON default, or PROTOBUF). Call before join().
+
+        Raises:
+            RTMSException: invalid value; PROTOBUF when SDK_FEATURES['PROTOBUF'] == 0; after join().
+        """
+        ...
+    def setMessageFormat(self, format: int) -> None:
+        """Select the message format (camelCase alias)"""
+        ...
+
+    def set_application_layer_encryption(self, enable: bool) -> None:
+        """Enable/disable application-layer encryption of media payloads (off by default). Call before join()."""
+        ...
+    def setApplicationLayerEncryption(self, enable: bool) -> None:
+        """Enable/disable application-layer encryption (camelCase alias)"""
+        ...
+
+    def enable_chat(self, enable: bool) -> None:
+        """Enable/disable meeting chat data (see SDK_FEATURES['CHAT'])"""
+        ...
+    def enableChat(self, enable: bool) -> None:
+        """Enable/disable meeting chat data (camelCase alias)"""
+        ...
+
+    def get_subscribed_events(self) -> List[int]:
+        """Event types the SDK accepted (diagnostics)"""
+        ...
+    def getSubscribedEvents(self) -> List[int]: ...
+    def get_pending_events(self) -> List[int]:
+        """Event types queued until the client is allocated / join is confirmed (diagnostics)"""
+        ...
+    def getPendingEvents(self) -> List[int]: ...
+    def get_failed_subscriptions(self) -> List[int]:
+        """Event types the SDK rejected when queued subscriptions were flushed (diagnostics)"""
+        ...
+    def getFailedSubscriptions(self) -> List[int]: ...
 
     def on_join_confirm(self, callback: Callable[[int], None]) -> None:
         """Register join confirm callback"""
@@ -468,7 +642,12 @@ class Client:
         ...
 
     def on_user_update(self, callback: Callable[[int, Participant], None]) -> None:
-        """Register user update callback"""
+        """Register a participant join/leave callback, called once per participant.
+
+        Driven by the participant join and leave events, which are subscribed
+        automatically. ``op`` is USER_JOIN or USER_LEAVE. For the event timestamp
+        and batched participants, use on_participant_event.
+        """
         ...
     def onUserUpdate(self, callback: Callable[[int, Participant], None]) -> None:
         """Register user update callback (legacy camelCase alias)"""
@@ -498,8 +677,18 @@ class Client:
         ...
     onTranscriptData: Callable  # camelCase alias
 
+    def on_chat_data(self, callback: Callable[[bytes, int, int, Metadata], None]) -> None:
+        """
+        Register a meeting chat callback. Supports executor and async coroutines.
+
+        When chat is not supported by this platform's SDK (SDK_FEATURES['CHAT'] == 0)
+        a warning is logged and the callback never fires.
+        """
+        ...
+    onChatData: Callable  # camelCase alias
+
     def on_leave(self, callback: Callable[[int], None]) -> None:
-        """Register leave callback"""
+        """Register leave callback. Polling of this client stops automatically after it returns."""
         ...
     def onLeave(self, callback: Callable[[int], None]) -> None:
         """Register leave callback (legacy camelCase alias)"""
@@ -603,21 +792,22 @@ class Client:
         """Register raw JSON event callback (legacy camelCase alias)"""
         ...
 
-    def subscribe_event(self, events: List[int]) -> bool:
+    def subscribe_event(self, events: List[int]) -> None:
         """
         Subscribe to receive specific event types.
 
         Note: Typed event callbacks (on_participant_event, on_active_speaker_event, etc.)
-        automatically subscribe to their respective events.
+        automatically subscribe to their respective events. Subscriptions made before
+        join() are queued and sent once the join is confirmed.
 
         Args:
             events: List of event type constants (e.g., [EVENT_PARTICIPANT_JOIN, EVENT_PARTICIPANT_LEAVE])
 
-        Returns:
-            True if subscription was successful
+        Raises:
+            RTMSException: if the SDK rejects an immediate (post-join) subscription
         """
         ...
-    def subscribeEvent(self, events: List[int]) -> bool:
+    def subscribeEvent(self, events: List[int]) -> None:
         """Subscribe to event types (legacy camelCase alias)"""
         ...
 
@@ -640,9 +830,11 @@ class Client:
         self,
         callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         port: Optional[int] = None,
-        path: Optional[str] = None
+        path: Optional[str] = None,
+        secret: Optional[str] = None,
+        verify: Optional[bool] = None
     ) -> Callable[[Dict[str, Any]], None]:
-        """Register webhook event handler"""
+        """Register webhook event handler (verifies x-zm-signature when a webhook secret is available)"""
         ...
 
 # ============================================================================
@@ -693,6 +885,17 @@ EVENT_USER_ANSWERED: int
 EVENT_USER_END: int
 EVENT_USER_HOLD: int
 EVENT_USER_UNHOLD: int
+EVENT_CHAT_GROUP_CREATE: int
+EVENT_CHAT_GROUP_DELETE: int
+EVENT_CHAT_GROUP_MEMBERS_ADD: int
+EVENT_CHAT_GROUP_MEMBERS_DELETE: int
+EVENT_CHAT_GROUP_MEMBER_STATUS_UPDATE: int
+
+# Platform the native module was built for, e.g. "linux-x64" or "darwin-arm64"
+SDK_PLATFORM: str
+# Capabilities of the RTMS SDK this module was built against (1 = supported):
+# keys SET_OPTION, SRT, PROTOBUF, CHAT, CHANNEL_ID
+SDK_FEATURES: Dict[str, int]
 
 # ============================================================================
 # Constants - Status Codes
@@ -739,6 +942,18 @@ class MediaDataType(IntEnum): ...
 class SessionState(IntEnum): ...
 class StreamState(IntEnum): ...
 class EventType(IntEnum): ...
+class ZccVoiceEventType(IntEnum):
+    """Zoom Contact Center voice events (includes CONFERENCE_PARTICIPANT_LEFT=29)"""
+    ...
+class EventCode(IntEnum):
+    """Globally unique event codes: common 0-999, meeting 1000-1999, ZCC 2000-2999, Zoom Phone 3000-3999"""
+    ...
+class TransportProtocol(IntEnum):
+    WEBSOCKET: int
+    SRT: int
+class MessageFormat(IntEnum):
+    JSON: int
+    PROTOBUF: int
 class MessageType(IntEnum): ...
 class StopReason(IntEnum): ...
 class TranscriptLanguage(IntEnum): ...
@@ -799,7 +1014,9 @@ def generate_signature(client: str, secret: str, uuid: str, stream_id: str) -> s
 def onWebhookEvent(
     callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     port: Optional[int] = None,
-    path: Optional[str] = None
+    path: Optional[str] = None,
+    secret: Optional[str] = None,
+    verify: Optional[bool] = None
 ) -> Callable[[Dict[str, Any]], None]:
     """
     Start a webhook server to receive events from Zoom.
@@ -814,6 +1031,9 @@ def onWebhookEvent(
         callback: Function to call when a webhook is received
         port: Port to listen on. Defaults to ZM_RTMS_PORT env var or 8080
         path: URL path to listen on. Defaults to ZM_RTMS_PATH env var or '/'
+        secret: Webhook Secret Token (defaults to ZM_RTMS_WEBHOOK_SECRET). When available,
+            x-zm-signature is verified (401 on failure) and endpoint.url_validation answered.
+        verify: Verify signatures (default: True when a secret is available)
 
     Returns:
         Decorator function if used as a decorator
@@ -822,6 +1042,55 @@ def onWebhookEvent(
 
 # Alias for backwards compatibility
 on_webhook_event = onWebhookEvent
+
+def verify_webhook_signature(
+    payload: Union[bytes, str, Mapping[str, Any]],
+    timestamp: Optional[str],
+    signature: Optional[str],
+    secret: Optional[str] = None,
+    tolerance_seconds: int = 300,
+) -> bool:
+    """
+    Verify a Zoom webhook signature (x-zm-signature). Prefer the raw body bytes.
+
+    Raises:
+        ValueError: if no secret is available (pass it or set ZM_RTMS_WEBHOOK_SECRET)
+    """
+    ...
+verifyWebhookSignature = verify_webhook_signature
+
+def webhook_validation_response(plain_token: str, secret: Optional[str] = None) -> Dict[str, str]:
+    """Build {"plainToken", "encryptedToken"} for endpoint.url_validation (verified requests only)."""
+    ...
+webhookValidationResponse = webhook_validation_response
+
+class WebhookResult:
+    """Result of a framework-agnostic webhook handler call"""
+    status: int
+    body: Dict[str, Any]
+    headers: Dict[str, str]
+    payload: Optional[Dict[str, Any]]
+    def json(self) -> str: ...
+
+def webhook_handler(
+    callback: Callable[[Dict[str, Any]], Any],
+    *,
+    secret: Optional[str] = None,
+    verify: Optional[bool] = None,
+    tolerance_seconds: int = 300,
+) -> Callable[[Union[bytes, str, Mapping[str, Any]], Optional[Mapping[str, str]]], WebhookResult]:
+    """Framework-agnostic handler: call with (body, headers), get a WebhookResult (FastAPI, Flask, ...)."""
+    ...
+
+def webhook_handler_async(
+    callback: Callable[[Dict[str, Any]], Any],
+    *,
+    secret: Optional[str] = None,
+    verify: Optional[bool] = None,
+    tolerance_seconds: int = 300,
+) -> Callable[[Union[bytes, str, Mapping[str, Any]], Optional[Mapping[str, str]]], Awaitable[WebhookResult]]:
+    """Async variant of webhook_handler (aiohttp, Starlette, ...); awaits coroutine callbacks."""
+    ...
 
 # ============================================================================
 # Event Loop Functions
@@ -893,8 +1162,9 @@ def stop() -> None:
 # Logging
 # ============================================================================
 
-class LogLevel:
+class LogLevel(IntEnum):
     """Available log levels for RTMS SDK logging"""
+    OFF: int
     ERROR: int
     WARN: int
     INFO: int
@@ -905,6 +1175,12 @@ class LogFormat:
     """Available log output formats"""
     PROGRESSIVE: str
     JSON: str
+
+TRACE_LOGGING_LEVEL: int  # stdlib logging level used for TRACE with backend='logging' (5)
+
+def log_trace(component: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
+    """Log a trace message"""
+    ...
 
 def log_debug(component: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
     """Log a debug message"""
@@ -922,6 +1198,23 @@ def log_error(component: str, message: str, details: Optional[Dict[str, Any]] = 
     """Log an error message"""
     ...
 
+class LogRecordDict(TypedDict):
+    timestamp: str
+    level: int
+    level_name: str
+    component: str
+    message: str
+    details: Optional[Any]
+    stream_id: Optional[str]
+    source: Literal['python', 'native']
+
 def configure_logger(options: Dict[str, Any]) -> None:
-    """Configure the logger with the specified options"""
+    """
+    Configure the logger.
+
+    Options: level (LogLevel or name, also applied to the native core), format
+    ('progressive'|'json'), enabled (bool), backend ('print' default | 'logging'
+    for the stdlib logging module, loggers 'rtms.<component>'), sink
+    (callable(LogRecordDict) or None).
+    """
     ...

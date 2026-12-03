@@ -3,6 +3,9 @@
 #include <pybind11/stl.h>
 
 #include "rtms.h"
+#include "rtms_log.h"
+
+#include <algorithm>
 
 namespace py = pybind11;
 using namespace rtms;
@@ -37,6 +40,7 @@ public:
     // that the caller can set up the client fully before calling alloc()+join().
     void alloc() {
         if (client_) return;  // idempotent
+        requireNotReleased("alloc");
         client_ = std::make_unique<Client>();
 
         // Replay buffered callbacks
@@ -47,6 +51,7 @@ public:
         if (!video_data_callback_.is_none())     _registerVideoData();
         if (!deskshare_data_callback_.is_none()) _registerDeskshareData();
         if (!transcript_data_callback_.is_none()) _registerTranscriptData();
+        if (!chat_data_callback_.is_none())      _registerChatData();
         if (!leave_callback_.is_none())          _registerLeave();
         if (!event_ex_callback_.is_none())       _registerEventEx();
         if (!participant_video_callback_.is_none()) _registerParticipantVideo();
@@ -57,7 +62,21 @@ public:
         if (pending_video_params_)      client_->setVideoParams(*pending_video_params_);
         if (pending_deskshare_params_)  client_->setDeskshareParams(*pending_deskshare_params_);
         if (pending_transcript_params_) client_->setTranscriptParams(*pending_transcript_params_);
+
+        // Replay connection options BEFORE the proxy so the SRT/proxy conflict
+        // check sees the transport (values were validated when set).
+        if (pending_transport_protocol_) client_->setTransportProtocol(pending_transport_protocol_);
+        if (pending_message_format_)     client_->setMessageFormat(pending_message_format_);
+        if (pending_ale_set_)            client_->setApplicationLayerEncryption(pending_ale_);
         if (!pending_proxy_type_.empty()) client_->setProxy(pending_proxy_type_, pending_proxy_url_);
+
+        // Replay event subscriptions buffered before alloc().
+        if (!pending_subscriptions_.empty()) {
+            RTMS_LOG(Debug, "events", "", "replaying " << pending_subscriptions_.size()
+                     << " event subscription(s) buffered before alloc()");
+            client_->subscribeEvent(pending_subscriptions_);
+            pending_subscriptions_.clear();
+        }
     }
 
     bool isAllocated() const { return client_ != nullptr; }
@@ -69,6 +88,7 @@ public:
     void join(const std::string& uuid, const std::string& stream_id,
              const std::string& signature, const std::string& server_urls,
              int timeout = -1) {
+        requireNotReleased("join");
         if (!client_) throw std::runtime_error("alloc() must be called before join()");
         client_->join(uuid, stream_id, signature, server_urls, timeout);
     }
@@ -84,17 +104,30 @@ public:
     }
 
     void release() {
-        if (!client_) return;
         // Hold poll_mutex_ for the entire release sequence so that any in-flight
-        // poll() completes before we tear down the C SDK handle.
-        std::lock_guard<std::mutex> lk(poll_mutex_);
+        // poll() completes before we tear down the C SDK handle. Acquire it with
+        // the GIL released: a callback running inside poll() holds poll_mutex_
+        // and needs the GIL, so blocking on the mutex while holding the GIL
+        // would deadlock the interpreter. client_ is checked under the lock so
+        // concurrent release() calls are safe no-ops.
+        std::unique_lock<std::mutex> lk(poll_mutex_, std::defer_lock);
+        {
+            py::gil_scoped_release nogil;
+            lk.lock();
+        }
+        if (!client_) return;
         // markClosed() sets sdk_opened_=false so that stopCallbacks() calls
         // setOnAudioData/Video/etc. with empty lambdas without triggering
         // configure() on an already-dead session (avoids 4 spurious warnings).
         client_->markClosed();
-        stopCallbacks();
+        try {
+            stopCallbacks();
+        } catch (const std::exception&) {
+            // Clearing callbacks must never prevent the SDK handle from being freed.
+        }
         client_->release();
         client_.reset();  // prevent subsequent poll() from calling into released SDK
+        released_ = true;  // later calls throw instead of buffering for an alloc() that never comes
     }
 
     std::string uuid() const {
@@ -125,22 +158,56 @@ public:
         if (client_) client_->enableDeskshare(enable);
     }
 
+    void enableChat(bool enable) {
+        if (client_) client_->enableChat(enable);
+    }
+
+    // ========================================================================
+    // Connection options. Validated eagerly (same rules and
+    // messages as Node), buffered pre-alloc, applied at join.
+    // ========================================================================
+
+    void setTransportProtocol(int protocol) {
+        requireNotReleased("setTransportProtocol");
+        Client::validateTransportProtocol(protocol);
+        Client::validateProxyCompatibility(protocol, pending_proxy_type_);
+        if (client_) client_->setTransportProtocol(protocol);
+        pending_transport_protocol_ = protocol;
+    }
+
+    void setMessageFormat(int format) {
+        requireNotReleased("setMessageFormat");
+        Client::validateMessageFormat(format);
+        if (client_) client_->setMessageFormat(format);
+        pending_message_format_ = format;
+    }
+
+    void setApplicationLayerEncryption(bool enable) {
+        requireNotReleased("setApplicationLayerEncryption");
+        if (client_) client_->setApplicationLayerEncryption(enable);
+        pending_ale_ = enable;
+        pending_ale_set_ = true;
+    }
+
     // ========================================================================
     // Parameter Setting Methods
     // Buffer params pre-alloc; apply immediately post-alloc.
     // ========================================================================
 
     void setAudioParams(const AudioParams& params) {
+        params.validate();  // throw now (as Node does), not later on the loop thread at alloc()
         pending_audio_params_ = std::make_unique<AudioParams>(params);
         if (client_) client_->setAudioParams(params);
     }
 
     void setVideoParams(const VideoParams& params) {
+        params.validate();  // throw now (as Node does), not later on the loop thread at alloc()
         pending_video_params_ = std::make_unique<VideoParams>(params);
         if (client_) client_->setVideoParams(params);
     }
 
     void setDeskshareParams(const DeskshareParams& params) {
+        params.validate();  // throw now (as Node does), not later on the loop thread at alloc()
         pending_deskshare_params_ = std::make_unique<DeskshareParams>(params);
         if (client_) client_->setDeskshareParams(params);
     }
@@ -151,6 +218,8 @@ public:
     }
 
     void setProxy(const std::string& proxy_type, const std::string& proxy_url) {
+        requireNotReleased("setProxy");
+        Client::validateProxyCompatibility(pending_transport_protocol_, proxy_type);
         pending_proxy_type_ = proxy_type;
         pending_proxy_url_ = proxy_url;
         if (client_) client_->setProxy(proxy_type, proxy_url);
@@ -196,6 +265,17 @@ public:
         if (client_) _registerTranscriptData();
     }
 
+    // Returns None like the other data callbacks (decorator pattern). Check
+    // rtms.SDK_FEATURES["CHAT"] for support; a warning is logged when absent.
+    void onChatData(py::function callback) {
+        chat_data_callback_ = callback;
+        if (client_) _registerChatData();
+        if (!Client::sdkSupportsChat()) {
+            RTMS_LOG(Warn, "core", "", "chat data is not supported by the RTMS SDK on this platform ("
+                     << Client::platformName() << "); the on_chat_data callback will not fire");
+        }
+    }
+
     void onLeave(py::function callback) {
         leave_callback_ = callback;
         if (client_) _registerLeave();
@@ -211,6 +291,7 @@ public:
     // ========================================================================
 
     void subscribeVideo(int user_id, bool subscribe) {
+        requireNotReleased("subscribeVideo");
         if (!client_) throw std::runtime_error("alloc() must be called before subscribeVideo()");
         client_->subscribeVideo(user_id, subscribe);
     }
@@ -230,20 +311,72 @@ public:
     // ========================================================================
 
     void subscribeEvent(const std::vector<int>& events) {
+        requireNotReleased("subscribeEvent");
         if (!client_) {
-            // Buffer for replay after alloc
-            pending_subscriptions_.insert(pending_subscriptions_.end(), events.begin(), events.end());
+            // Buffer for replay in alloc() (deduplicated, order preserved)
+            for (int event : events) {
+                if (std::find(pending_subscriptions_.begin(), pending_subscriptions_.end(), event) ==
+                    pending_subscriptions_.end()) {
+                    pending_subscriptions_.push_back(event);
+                }
+            }
             return;
         }
         client_->subscribeEvent(events);
     }
 
     void unsubscribeEvent(const std::vector<int>& events) {
-        if (client_) client_->unsubscribeEvent(events);
+        requireNotReleased("unsubscribeEvent");
+        if (!client_) {
+            for (int event : events) {
+                pending_subscriptions_.erase(
+                    std::remove(pending_subscriptions_.begin(), pending_subscriptions_.end(), event),
+                    pending_subscriptions_.end());
+            }
+            return;
+        }
+        client_->unsubscribeEvent(events);
+    }
+
+    // Diagnostics: events accepted by the SDK, still queued (pre-alloc or
+    // pre-join-confirm), and rejected when the queue was flushed.
+    // Before alloc(), report the buffer the way the core will once it is
+    // replayed: implicit events count as subscribed, never as pending.
+    std::vector<int> getSubscribedEvents() const {
+        if (client_) return client_->subscribedEvents();
+        std::vector<int> implicit;
+        for (int event : pending_subscriptions_) {
+            if (rtms::Client::isImplicitEvent(event)) implicit.push_back(event);
+        }
+        return implicit;
+    }
+
+    std::vector<int> getPendingEvents() const {
+        if (!client_) {
+            std::vector<int> pending;
+            for (int event : pending_subscriptions_) {
+                if (!rtms::Client::isImplicitEvent(event)) pending.push_back(event);
+            }
+            return pending;
+        }
+        return client_->pendingEvents();
+    }
+
+    std::vector<int> getFailedSubscriptions() const {
+        return client_ ? client_->failedSubscriptions() : std::vector<int>{};
     }
 
 private:
+    // Same error (code and text) as Client::requireSdk, which Node hits after release.
+    void requireNotReleased(const char* operation) const {
+        if (released_) {
+            throw Exception(RTMS_SDK_INVALID_STATUS,
+                            std::string(operation) + " failed: client has been released (create a new Client)");
+        }
+    }
+
     std::unique_ptr<Client> client_;
+    bool released_ = false;  // release() freed an allocated handle; this PyClient is done
     std::mutex poll_mutex_;  // guards poll() vs release() race
 
     // Python callback storage (buffered pre-alloc, registered post-alloc)
@@ -254,6 +387,7 @@ private:
     py::object video_data_callback_ = py::none();
     py::object deskshare_data_callback_ = py::none();
     py::object transcript_data_callback_ = py::none();
+    py::object chat_data_callback_ = py::none();
     py::object leave_callback_ = py::none();
     py::object event_ex_callback_ = py::none();
     py::object participant_video_callback_ = py::none();
@@ -267,6 +401,10 @@ private:
     std::string pending_proxy_type_;
     std::string pending_proxy_url_;
     std::vector<int> pending_subscriptions_;
+    int  pending_transport_protocol_ = 0;
+    int  pending_message_format_ = 0;
+    bool pending_ale_ = false;
+    bool pending_ale_set_ = false;
 
     // ── Private registration helpers ────────────────────────────────────────
     // Each helper wires one stored py::object into the C++ Client.
@@ -277,7 +415,7 @@ private:
             if (!join_confirm_callback_.is_none()) {
                 py::gil_scoped_acquire acquire;
                 try { join_confirm_callback_(reason); }
-                catch (const py::error_already_set& e) { py::print("Error in join_confirm callback:", e.what()); }
+                catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in join_confirm callback: " << e.what()); }
             }
         });
     }
@@ -287,7 +425,7 @@ private:
             if (!session_update_callback_.is_none()) {
                 py::gil_scoped_acquire acquire;
                 try { session_update_callback_(op, session); }
-                catch (const py::error_already_set& e) { py::print("Error in session_update callback:", e.what()); }
+                catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in session_update callback: " << e.what()); }
             }
         });
     }
@@ -297,7 +435,7 @@ private:
             if (!user_update_callback_.is_none()) {
                 py::gil_scoped_acquire acquire;
                 try { user_update_callback_(op, participant); }
-                catch (const py::error_already_set& e) { py::print("Error in user_update callback:", e.what()); }
+                catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in user_update callback: " << e.what()); }
             }
         });
     }
@@ -309,7 +447,7 @@ private:
                 try {
                     py::bytes py_data(reinterpret_cast<const char*>(data.data()), data.size());
                     audio_data_callback_(py_data, data.size(), timestamp, metadata);
-                } catch (const py::error_already_set& e) { py::print("Error in audio_data callback:", e.what()); }
+                } catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in audio_data callback: " << e.what()); }
             }
         });
     }
@@ -321,7 +459,7 @@ private:
                 try {
                     py::bytes py_data(reinterpret_cast<const char*>(data.data()), data.size());
                     video_data_callback_(py_data, data.size(), timestamp, metadata);
-                } catch (const py::error_already_set& e) { py::print("Error in video_data callback:", e.what()); }
+                } catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in video_data callback: " << e.what()); }
             }
         });
     }
@@ -333,7 +471,7 @@ private:
                 try {
                     py::bytes py_data(reinterpret_cast<const char*>(data.data()), data.size());
                     deskshare_data_callback_(py_data, data.size(), timestamp, metadata);
-                } catch (const py::error_already_set& e) { py::print("Error in deskshare_data callback:", e.what()); }
+                } catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in deskshare_data callback: " << e.what()); }
             }
         });
     }
@@ -345,7 +483,19 @@ private:
                 try {
                     py::bytes py_data(reinterpret_cast<const char*>(data.data()), data.size());
                     transcript_data_callback_(py_data, data.size(), timestamp, metadata);
-                } catch (const py::error_already_set& e) { py::print("Error in transcript_data callback:", e.what()); }
+                } catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in transcript_data callback: " << e.what()); }
+            }
+        });
+    }
+
+    void _registerChatData() {
+        client_->setOnChatData([this](const std::vector<uint8_t>& data, uint64_t timestamp, const Metadata& metadata) {
+            if (!chat_data_callback_.is_none()) {
+                py::gil_scoped_acquire acquire;
+                try {
+                    py::bytes py_data(reinterpret_cast<const char*>(data.data()), data.size());
+                    chat_data_callback_(py_data, data.size(), timestamp, metadata);
+                } catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in chat_data callback: " << e.what()); }
             }
         });
     }
@@ -355,7 +505,7 @@ private:
             if (!leave_callback_.is_none()) {
                 py::gil_scoped_acquire acquire;
                 try { leave_callback_(reason); }
-                catch (const py::error_already_set& e) { py::print("Error in leave callback:", e.what()); }
+                catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in leave callback: " << e.what()); }
             }
         });
     }
@@ -365,7 +515,7 @@ private:
             if (!event_ex_callback_.is_none()) {
                 py::gil_scoped_acquire acquire;
                 try { event_ex_callback_(event_data); }
-                catch (const py::error_already_set& e) { py::print("Error in event_ex callback:", e.what()); }
+                catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in event_ex callback: " << e.what()); }
             }
         });
     }
@@ -375,7 +525,7 @@ private:
             if (!participant_video_callback_.is_none()) {
                 py::gil_scoped_acquire acquire;
                 try { participant_video_callback_(users, is_on); }
-                catch (const py::error_already_set& e) { py::print("Error in participant_video callback:", e.what()); }
+                catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in participant_video callback: " << e.what()); }
             }
         });
     }
@@ -385,7 +535,7 @@ private:
             if (!video_subscribed_callback_.is_none()) {
                 py::gil_scoped_acquire acquire;
                 try { video_subscribed_callback_(user_id, status, error); }
-                catch (const py::error_already_set& e) { py::print("Error in video_subscribed callback:", e.what()); }
+                catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in video_subscribed callback: " << e.what()); }
             }
         });
     }
@@ -398,6 +548,7 @@ private:
         video_data_callback_ = py::none();
         deskshare_data_callback_ = py::none();
         transcript_data_callback_ = py::none();
+        chat_data_callback_ = py::none();
         leave_callback_ = py::none();
         event_ex_callback_ = py::none();
         participant_video_callback_ = py::none();
@@ -413,6 +564,9 @@ private:
             client_->setOnVideoData([](const std::vector<uint8_t>&, uint64_t, const Metadata&) {});
             client_->setOnDeskshareData([](const std::vector<uint8_t>&, uint64_t, const Metadata&) {});
             client_->setOnTranscriptData([](const std::vector<uint8_t>&, uint64_t, const Metadata&) {});
+            if (Client::sdkSupportsChat() && !chat_data_callback_.is_none()) {
+                client_->setOnChatData([](const std::vector<uint8_t>&, uint64_t, const Metadata&) {});
+            }
             client_->setOnLeave([](int) {});
             client_->setOnEventEx([](const std::string&) {});
             client_->setOnParticipantVideo([](const std::vector<int>&, bool) {});
@@ -455,21 +609,39 @@ PYBIND11_MODULE(_rtms, m) {
         .def_property_readonly("lid", &AiTargetLanguage::lid)
         .def_property_readonly("toneId", &AiTargetLanguage::toneId)
         .def_property_readonly("voiceId", &AiTargetLanguage::voiceId)
-        .def_property_readonly("engine", &AiTargetLanguage::engine);
+        .def_property_readonly("engine", &AiTargetLanguage::engine)
+        .def_property_readonly("userIds", &AiTargetLanguage::userIds)
+        // snake_case aliases
+        .def_property_readonly("tone_id", &AiTargetLanguage::toneId)
+        .def_property_readonly("voice_id", &AiTargetLanguage::voiceId)
+        .def_property_readonly("user_ids", &AiTargetLanguage::userIds);
 
     py::class_<AiInterpreter>(m, "AiInterpreter")
         .def_property_readonly("lid", &AiInterpreter::lid)
         .def_property_readonly("timestamp", &AiInterpreter::timestamp)
         .def_property_readonly("channelNum", &AiInterpreter::channelNum)
         .def_property_readonly("sampleRate", &AiInterpreter::sampleRate)
-        .def_property_readonly("targets", &AiInterpreter::targets);
+        .def_property_readonly("voiceCloneConsent", &AiInterpreter::voiceCloneConsent)
+        .def_property_readonly("targets", &AiInterpreter::targets)
+        // snake_case aliases
+        .def_property_readonly("channel_num", &AiInterpreter::channelNum)
+        .def_property_readonly("sample_rate", &AiInterpreter::sampleRate)
+        .def_property_readonly("voice_clone_consent", &AiInterpreter::voiceCloneConsent);
 
     py::class_<Metadata>(m, "Metadata")
         .def_property_readonly("userName", &Metadata::userName)
         .def_property_readonly("userId", &Metadata::userId)
+        .def_property_readonly("channelId", &Metadata::channelId)
         .def_property_readonly("startTs", &Metadata::startTs)
         .def_property_readonly("endTs", &Metadata::endTs)
-        .def_property_readonly("aiInterpreter", &Metadata::aiInterpreter);
+        .def_property_readonly("aiInterpreter", &Metadata::aiInterpreter)
+        // snake_case aliases
+        .def_property_readonly("user_name", &Metadata::userName)
+        .def_property_readonly("user_id", &Metadata::userId)
+        .def_property_readonly("channel_id", &Metadata::channelId)
+        .def_property_readonly("start_ts", &Metadata::startTs)
+        .def_property_readonly("end_ts", &Metadata::endTs)
+        .def_property_readonly("ai_interpreter", &Metadata::aiInterpreter);
 
     // ========================================================================
     // Parameter Classes
@@ -589,7 +761,11 @@ PYBIND11_MODULE(_rtms, m) {
         },
              "Initialize the RTMS SDK",
              py::arg("ca_path"), py::arg("is_verify_cert") = 1, py::arg("agent") = nullptr)
+        // Release the GIL: the SDK's uninit stops every thread it registered,
+        // including Python threads that used a client, and waits for each to
+        // acknowledge. Holding the GIL here blocks those threads forever.
         .def_static("uninitialize", &Client::uninitialize,
+             py::call_guard<py::gil_scoped_release>(),
              "Uninitialize the RTMS SDK")
         .def("alloc", &PyClient::alloc,
              "Allocate the C SDK handle. Must be called from the thread that will own this "
@@ -627,6 +803,40 @@ PYBIND11_MODULE(_rtms, m) {
              "Enable/disable deskshare streaming")
         .def("enableDeskshare", &PyClient::enableDeskshare,
              "Enable/disable deskshare streaming")
+        .def("enable_chat", &PyClient::enableChat,
+             "Enable/disable meeting chat data (see SDK_FEATURES['CHAT'] for platform support)")
+        .def("enableChat", &PyClient::enableChat,
+             "Enable/disable meeting chat data (see SDK_FEATURES['CHAT'] for platform support)")
+        .def("set_transport_protocol", &PyClient::setTransportProtocol,
+             "Select the media transport (TransportProtocol.WEBSOCKET or SRT). Must be called before join()",
+             py::arg("protocol"))
+        .def("setTransportProtocol", &PyClient::setTransportProtocol,
+             "Select the media transport (TransportProtocol.WEBSOCKET or SRT). Must be called before join()",
+             py::arg("protocol"))
+        .def("set_message_format", &PyClient::setMessageFormat,
+             "Select the message format (MessageFormat.JSON or PROTOBUF). Must be called before join()",
+             py::arg("format"))
+        .def("setMessageFormat", &PyClient::setMessageFormat,
+             "Select the message format (MessageFormat.JSON or PROTOBUF). Must be called before join()",
+             py::arg("format"))
+        .def("set_application_layer_encryption", &PyClient::setApplicationLayerEncryption,
+             "Enable/disable application-layer encryption of media payloads. Must be called before join()",
+             py::arg("enable"))
+        .def("setApplicationLayerEncryption", &PyClient::setApplicationLayerEncryption,
+             "Enable/disable application-layer encryption of media payloads. Must be called before join()",
+             py::arg("enable"))
+        .def("get_subscribed_events", &PyClient::getSubscribedEvents,
+             "Event types accepted by the SDK")
+        .def("getSubscribedEvents", &PyClient::getSubscribedEvents,
+             "Event types accepted by the SDK")
+        .def("get_pending_events", &PyClient::getPendingEvents,
+             "Event types queued until the client is allocated / join is confirmed")
+        .def("getPendingEvents", &PyClient::getPendingEvents,
+             "Event types queued until the client is allocated / join is confirmed")
+        .def("get_failed_subscriptions", &PyClient::getFailedSubscriptions,
+             "Event types the SDK rejected when queued subscriptions were flushed")
+        .def("getFailedSubscriptions", &PyClient::getFailedSubscriptions,
+             "Event types the SDK rejected when queued subscriptions were flushed")
         .def("set_audio_params", &PyClient::setAudioParams,
              "Set audio parameters")
         .def("setAudioParams", &PyClient::setAudioParams,
@@ -677,6 +887,10 @@ PYBIND11_MODULE(_rtms, m) {
              "Register transcript data callback")
         .def("onTranscriptData", &PyClient::onTranscriptData,
              "Register transcript data callback")
+        .def("on_chat_data", &PyClient::onChatData,
+             "Register meeting chat data callback (see SDK_FEATURES['CHAT'] for platform support)")
+        .def("onChatData", &PyClient::onChatData,
+             "Register meeting chat data callback (see SDK_FEATURES['CHAT'] for platform support)")
         .def("on_leave", &PyClient::onLeave,
              "Register leave callback")
         .def("onLeave", &PyClient::onLeave,
@@ -762,6 +976,12 @@ PYBIND11_MODULE(_rtms, m) {
     m.attr("EVENT_USER_END") = py::int_(static_cast<int>(ZCC_VOICE_EVENT_TYPE::USER_END));
     m.attr("EVENT_USER_HOLD") = py::int_(static_cast<int>(ZCC_VOICE_EVENT_TYPE::USER_HOLD));
     m.attr("EVENT_USER_UNHOLD") = py::int_(static_cast<int>(ZCC_VOICE_EVENT_TYPE::USER_UNHOLD));
+    // Meeting private chat group events
+    m.attr("EVENT_CHAT_GROUP_CREATE")               = py::int_(static_cast<int>(EVENT_TYPE::CHAT_GROUP_CREATE));
+    m.attr("EVENT_CHAT_GROUP_DELETE")               = py::int_(static_cast<int>(EVENT_TYPE::CHAT_GROUP_DELETE));
+    m.attr("EVENT_CHAT_GROUP_MEMBERS_ADD")          = py::int_(static_cast<int>(EVENT_TYPE::CHAT_GROUP_MEMBERS_ADD));
+    m.attr("EVENT_CHAT_GROUP_MEMBERS_DELETE")       = py::int_(static_cast<int>(EVENT_TYPE::CHAT_GROUP_MEMBERS_DELETE));
+    m.attr("EVENT_CHAT_GROUP_MEMBER_STATUS_UPDATE") = py::int_(static_cast<int>(EVENT_TYPE::CHAT_GROUP_MEMBER_STATUS_UPDATE));
 
     // ========================================================================
     // Constants - Error Codes
@@ -919,7 +1139,141 @@ PYBIND11_MODULE(_rtms, m) {
     eventType["USER_END"]          = (int)ZCC_VOICE_EVENT_TYPE::USER_END;
     eventType["USER_HOLD"]         = (int)ZCC_VOICE_EVENT_TYPE::USER_HOLD;
     eventType["USER_UNHOLD"]       = (int)ZCC_VOICE_EVENT_TYPE::USER_UNHOLD;
+    // Meeting private chat group events. Appended last: values
+    // 10-13 overlap the ZCC USER_* entries (event types are only unique within
+    // a product), and IntEnum keeps the first name for a value.
+    eventType["CHAT_GROUP_CREATE"]               = (int)EVENT_TYPE::CHAT_GROUP_CREATE;
+    eventType["CHAT_GROUP_DELETE"]               = (int)EVENT_TYPE::CHAT_GROUP_DELETE;
+    eventType["CHAT_GROUP_MEMBERS_ADD"]          = (int)EVENT_TYPE::CHAT_GROUP_MEMBERS_ADD;
+    eventType["CHAT_GROUP_MEMBERS_DELETE"]       = (int)EVENT_TYPE::CHAT_GROUP_MEMBERS_DELETE;
+    eventType["CHAT_GROUP_MEMBER_STATUS_UPDATE"] = (int)EVENT_TYPE::CHAT_GROUP_MEMBER_STATUS_UPDATE;
     m.attr("EventType") = eventType;
+
+    // ZCC voice event types (complete set)
+    py::dict zccVoiceEventType;
+    zccVoiceEventType["UNDEFINED"]                        = (int)ZCC_VOICE_EVENT_TYPE::UNDEFINED;
+    zccVoiceEventType["CONSUMER_ANSWERED"]                = (int)ZCC_VOICE_EVENT_TYPE::CONSUMER_ANSWERED;
+    zccVoiceEventType["CONSUMER_END"]                     = (int)ZCC_VOICE_EVENT_TYPE::CONSUMER_END;
+    zccVoiceEventType["USER_ANSWERED"]                    = (int)ZCC_VOICE_EVENT_TYPE::USER_ANSWERED;
+    zccVoiceEventType["USER_END"]                         = (int)ZCC_VOICE_EVENT_TYPE::USER_END;
+    zccVoiceEventType["USER_HOLD"]                        = (int)ZCC_VOICE_EVENT_TYPE::USER_HOLD;
+    zccVoiceEventType["USER_UNHOLD"]                      = (int)ZCC_VOICE_EVENT_TYPE::USER_UNHOLD;
+    zccVoiceEventType["MONITOR_STARTED"]                  = (int)ZCC_VOICE_EVENT_TYPE::MONITOR_STARTED;
+    zccVoiceEventType["MONITOR_TRANSITIONED"]             = (int)ZCC_VOICE_EVENT_TYPE::MONITOR_TRANSITIONED;
+    zccVoiceEventType["MONITOR_ENDED"]                    = (int)ZCC_VOICE_EVENT_TYPE::MONITOR_ENDED;
+    zccVoiceEventType["TAKEOVER_STARTED"]                 = (int)ZCC_VOICE_EVENT_TYPE::TAKEOVER_STARTED;
+    zccVoiceEventType["TRANSFER_INITIATED"]               = (int)ZCC_VOICE_EVENT_TYPE::TRANSFER_INITIATED;
+    zccVoiceEventType["TRANSFER_CANCELED"]                = (int)ZCC_VOICE_EVENT_TYPE::TRANSFER_CANCELED;
+    zccVoiceEventType["TRANSFER_ACCEPTED"]                = (int)ZCC_VOICE_EVENT_TYPE::TRANSFER_ACCEPTED;
+    zccVoiceEventType["TRANSFER_COMPLETED"]               = (int)ZCC_VOICE_EVENT_TYPE::TRANSFER_COMPLETED;
+    zccVoiceEventType["TRANSFER_REJECTED"]                = (int)ZCC_VOICE_EVENT_TYPE::TRANSFER_REJECTED;
+    zccVoiceEventType["TRANSFER_TIMEOUT"]                 = (int)ZCC_VOICE_EVENT_TYPE::TRANSFER_TIMEOUT;
+    zccVoiceEventType["CONFERENCE_CANCELED"]              = (int)ZCC_VOICE_EVENT_TYPE::CONFERENCE_CANCELED;
+    zccVoiceEventType["CONFERENCE_PARTICIPANT_CANCELED"]  = (int)ZCC_VOICE_EVENT_TYPE::CONFERENCE_PARTICIPANT_CANCELED;
+    zccVoiceEventType["CONFERENCE_PARTICIPANT_INVITED"]   = (int)ZCC_VOICE_EVENT_TYPE::CONFERENCE_PARTICIPANT_INVITED;
+    zccVoiceEventType["CONFERENCE_PARTICIPANT_REJECTED"]  = (int)ZCC_VOICE_EVENT_TYPE::CONFERENCE_PARTICIPANT_REJECTED;
+    zccVoiceEventType["CONFERENCE_PARTICIPANT_TIMEOUT"]   = (int)ZCC_VOICE_EVENT_TYPE::CONFERENCE_PARTICIPANT_TIMEOUT;
+    zccVoiceEventType["CONFERENCE_PARTICIPANT_LEFT"]      = (int)ZCC_VOICE_EVENT_TYPE::CONFERENCE_PARTICIPANT_LEFT;
+    zccVoiceEventType["FLOW_ENTER"]                       = (int)ZCC_VOICE_EVENT_TYPE::FLOW_ENTER;
+    zccVoiceEventType["FLOW_EXIT"]                        = (int)ZCC_VOICE_EVENT_TYPE::FLOW_EXIT;
+    zccVoiceEventType["DTMF_STARTED"]                     = (int)ZCC_VOICE_EVENT_TYPE::DTMF_STARTED;
+    zccVoiceEventType["DTMF_ENDED"]                       = (int)ZCC_VOICE_EVENT_TYPE::DTMF_ENDED;
+    zccVoiceEventType["QUEUE_WAITING"]                    = (int)ZCC_VOICE_EVENT_TYPE::QUEUE_WAITING;
+    m.attr("ZccVoiceEventType") = zccVoiceEventType;
+
+    // Globally unique event codes
+    py::dict eventCode;
+    eventCode["UNDEFINED"]                                    = (int)EVENT_CODE::UNDEFINED;
+    eventCode["FIRST_PACKET_TIMESTAMP"]                       = (int)EVENT_CODE::FIRST_PACKET_TIMESTAMP;
+    eventCode["MEDIA_CONNECTION_INTERRUPTED"]                 = (int)EVENT_CODE::MEDIA_CONNECTION_INTERRUPTED;
+    eventCode["VIDEO_SUBSCRIPTION_TERMINATED_BY_USER_LEAVE"]  = (int)EVENT_CODE::VIDEO_SUBSCRIPTION_TERMINATED_BY_USER_LEAVE;
+    eventCode["MEDIA_DATA_USER_INFO"]                         = (int)EVENT_CODE::MEDIA_DATA_USER_INFO;
+    eventCode["MEETING_ACTIVE_SPEAKER_CHANGE"]                = (int)EVENT_CODE::MEETING_ACTIVE_SPEAKER_CHANGE;
+    eventCode["MEETING_PARTICIPANT_JOIN"]                     = (int)EVENT_CODE::MEETING_PARTICIPANT_JOIN;
+    eventCode["MEETING_PARTICIPANT_LEAVE"]                    = (int)EVENT_CODE::MEETING_PARTICIPANT_LEAVE;
+    eventCode["MEETING_SHARING_START"]                        = (int)EVENT_CODE::MEETING_SHARING_START;
+    eventCode["MEETING_SHARING_STOP"]                         = (int)EVENT_CODE::MEETING_SHARING_STOP;
+    eventCode["MEETING_PARTICIPANT_VIDEO_ON"]                 = (int)EVENT_CODE::MEETING_PARTICIPANT_VIDEO_ON;
+    eventCode["MEETING_PARTICIPANT_VIDEO_OFF"]                = (int)EVENT_CODE::MEETING_PARTICIPANT_VIDEO_OFF;
+    eventCode["MEETING_CHAT_GROUP_CREATE"]                    = (int)EVENT_CODE::MEETING_CHAT_GROUP_CREATE;
+    eventCode["MEETING_CHAT_GROUP_DELETE"]                    = (int)EVENT_CODE::MEETING_CHAT_GROUP_DELETE;
+    eventCode["MEETING_CHAT_GROUP_MEMBERS_ADD"]               = (int)EVENT_CODE::MEETING_CHAT_GROUP_MEMBERS_ADD;
+    eventCode["MEETING_CHAT_GROUP_MEMBERS_DELETE"]            = (int)EVENT_CODE::MEETING_CHAT_GROUP_MEMBERS_DELETE;
+    eventCode["MEETING_CHAT_GROUP_MEMBER_STATUS_UPDATE"]      = (int)EVENT_CODE::MEETING_CHAT_GROUP_MEMBER_STATUS_UPDATE;
+    eventCode["ZCC_VOICE_CONSUMER_ANSWERED"]                  = (int)EVENT_CODE::ZCC_VOICE_CONSUMER_ANSWERED;
+    eventCode["ZCC_VOICE_CONSUMER_END"]                       = (int)EVENT_CODE::ZCC_VOICE_CONSUMER_END;
+    eventCode["ZCC_VOICE_USER_ANSWERED"]                      = (int)EVENT_CODE::ZCC_VOICE_USER_ANSWERED;
+    eventCode["ZCC_VOICE_USER_END"]                           = (int)EVENT_CODE::ZCC_VOICE_USER_END;
+    eventCode["ZCC_VOICE_USER_HOLD"]                          = (int)EVENT_CODE::ZCC_VOICE_USER_HOLD;
+    eventCode["ZCC_VOICE_USER_UNHOLD"]                        = (int)EVENT_CODE::ZCC_VOICE_USER_UNHOLD;
+    eventCode["ZCC_VOICE_MONITOR_STARTED"]                    = (int)EVENT_CODE::ZCC_VOICE_MONITOR_STARTED;
+    eventCode["ZCC_VOICE_MONITOR_TRANSITIONED"]               = (int)EVENT_CODE::ZCC_VOICE_MONITOR_TRANSITIONED;
+    eventCode["ZCC_VOICE_MONITOR_ENDED"]                      = (int)EVENT_CODE::ZCC_VOICE_MONITOR_ENDED;
+    eventCode["ZCC_VOICE_TAKEOVER_STARTED"]                   = (int)EVENT_CODE::ZCC_VOICE_TAKEOVER_STARTED;
+    eventCode["ZCC_VOICE_TRANSFER_INITIATED"]                 = (int)EVENT_CODE::ZCC_VOICE_TRANSFER_INITIATED;
+    eventCode["ZCC_VOICE_TRANSFER_CANCELED"]                  = (int)EVENT_CODE::ZCC_VOICE_TRANSFER_CANCELED;
+    eventCode["ZCC_VOICE_TRANSFER_ACCEPTED"]                  = (int)EVENT_CODE::ZCC_VOICE_TRANSFER_ACCEPTED;
+    eventCode["ZCC_VOICE_TRANSFER_COMPLETED"]                 = (int)EVENT_CODE::ZCC_VOICE_TRANSFER_COMPLETED;
+    eventCode["ZCC_VOICE_TRANSFER_REJECTED"]                  = (int)EVENT_CODE::ZCC_VOICE_TRANSFER_REJECTED;
+    eventCode["ZCC_VOICE_TRANSFER_TIMEOUT"]                   = (int)EVENT_CODE::ZCC_VOICE_TRANSFER_TIMEOUT;
+    eventCode["ZCC_VOICE_CONFERENCE_CANCELED"]                = (int)EVENT_CODE::ZCC_VOICE_CONFERENCE_CANCELED;
+    eventCode["ZCC_VOICE_CONFERENCE_PARTICIPANT_CANCELED"]    = (int)EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_CANCELED;
+    eventCode["ZCC_VOICE_CONFERENCE_PARTICIPANT_INVITED"]     = (int)EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_INVITED;
+    eventCode["ZCC_VOICE_CONFERENCE_PARTICIPANT_REJECTED"]    = (int)EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_REJECTED;
+    eventCode["ZCC_VOICE_CONFERENCE_PARTICIPANT_TIMEOUT"]     = (int)EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_TIMEOUT;
+    eventCode["ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT"]        = (int)EVENT_CODE::ZCC_VOICE_CONFERENCE_PARTICIPANT_LEFT;
+    eventCode["ZCC_VOICE_FLOW_ENTER"]                         = (int)EVENT_CODE::ZCC_VOICE_FLOW_ENTER;
+    eventCode["ZCC_VOICE_FLOW_EXIT"]                          = (int)EVENT_CODE::ZCC_VOICE_FLOW_EXIT;
+    eventCode["ZCC_VOICE_DTMF_STARTED"]                       = (int)EVENT_CODE::ZCC_VOICE_DTMF_STARTED;
+    eventCode["ZCC_VOICE_DTMF_ENDED"]                         = (int)EVENT_CODE::ZCC_VOICE_DTMF_ENDED;
+    eventCode["ZCC_VOICE_QUEUE_WAITING"]                      = (int)EVENT_CODE::ZCC_VOICE_QUEUE_WAITING;
+    eventCode["ZP_CALL_INFO_UPDATED"]                         = (int)EVENT_CODE::ZP_CALL_INFO_UPDATED;
+    eventCode["ZP_CALL_HOLD"]                                 = (int)EVENT_CODE::ZP_CALL_HOLD;
+    eventCode["ZP_CALL_RESUME"]                               = (int)EVENT_CODE::ZP_CALL_RESUME;
+    eventCode["ZP_CALL_TRANSFER_COMPLETED"]                   = (int)EVENT_CODE::ZP_CALL_TRANSFER_COMPLETED;
+    m.attr("EventCode") = eventCode;
+
+    // Connection options
+    py::dict transportProtocol;
+    transportProtocol["WEBSOCKET"] = (int)TRANSPORT_PROTOCOL::WEBSOCKET;
+    transportProtocol["SRT"]       = (int)TRANSPORT_PROTOCOL::SRT;
+    m.attr("TransportProtocol") = transportProtocol;
+
+    py::dict messageFormat;
+    messageFormat["JSON"]     = (int)MESSAGE_FORMAT::JSON;
+    messageFormat["PROTOBUF"] = (int)MESSAGE_FORMAT::PROTOBUF;
+    m.attr("MessageFormat") = messageFormat;
+
+    // Capabilities of the RTMS SDK this module was built against (1 = supported)
+    py::dict sdkFeatures;
+    sdkFeatures["SET_OPTION"] = Client::sdkSupportsOptions() ? 1 : 0;
+    sdkFeatures["SRT"]        = Client::sdkSupportsOptions() ? 1 : 0;
+    sdkFeatures["PROTOBUF"]   = Client::sdkSupportsOptions() ? 1 : 0;
+    sdkFeatures["CHAT"]       = Client::sdkSupportsChat() ? 1 : 0;
+    sdkFeatures["CHANNEL_ID"] = Client::sdkSupportsChannelId() ? 1 : 0;
+    m.attr("SDK_FEATURES") = sdkFeatures;
+    m.attr("SDK_PLATFORM") = py::str(Client::platformName());
+
+    // ========================================================================
+    // Core log plumbing (used by rtms/__init__.py; not part of the public API)
+    // ========================================================================
+    m.def("_set_log_level", [](int level) {
+        rtms::log::setLevel(static_cast<rtms::log::Level>(level));
+        return static_cast<int>(rtms::log::level());
+    });
+    m.def("_get_log_level", []() { return static_cast<int>(rtms::log::level()); });
+    m.def("_attach_log_queue", []() {
+        rtms::log::setSink(rtms::log::Sink::Queue);
+        return rtms::log::sink() == rtms::log::Sink::Queue;
+    });
+    m.def("_drain_logs", []() {
+        auto records = rtms::log::drain();
+        py::list out;
+        for (const auto& r : records) {
+            out.append(py::make_tuple(r.timestamp_ms, static_cast<int>(r.level), r.component, r.message, r.stream_id));
+        }
+        return out;
+    });
 
     // ========================================================================
     // Constants - Message Type

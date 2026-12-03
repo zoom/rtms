@@ -78,10 +78,9 @@ function prepareBuildDir() {
   if (tarball) {
     // Extract prebuild to project root (tarball contains build/Release/ prefix)
     // This extracts to ./build/Release/
-    tar.extract({
+    tar.extractSync({
       file: tarball,
-      cwd: process.cwd(),
-      sync: true
+      cwd: process.cwd()
     });
 
     // The tarball extracts to build/Release/ at project root
@@ -111,10 +110,9 @@ function extractFrameworks(buildDir) {
   for (const archive of frameworkArchives) {
     const archivePath = join(buildDir, archive);
     try {
-      tar.extract({
+      tar.extractSync({
         file: archivePath,
-        cwd: buildDir,
-        sync: true
+        cwd: buildDir
       });
       // Remove the archive after extraction
       rmSync(archivePath);
@@ -211,6 +209,15 @@ describe('npm pack → install → load integration', () => {
         'package/src/rtms.h'
       ])
     );
+
+    // Tests, live checks and maintainer tooling must never ship to SDK users
+    const internal = files.filter(f =>
+      f.startsWith('package/tests/') ||
+      f.startsWith('package/e2e/') ||
+      f.includes('__pycache__') ||
+      /^package\/scripts\/(?!install\.js$|check-deps\.js$)/.test(f)
+    );
+    expect(internal).toEqual([]);
   });
 
   test('native module loads after install from tarball', () => {

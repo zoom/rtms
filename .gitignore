@@ -46,8 +46,8 @@ scripts/**/*
 !src/rtms/*.py
 !src/rtms/*.pyi
 
-!tests/**.py
-!tests/**.js
+!tests/**/*.py
+!tests/**/*.js
 
 # MacOS
 .DS_Store
@@ -242,6 +242,8 @@ web_modules/
 
 # dotenv environment variable files
 .env
+.env.test
+.env.development
 .env.development.local
 .env.test.local
 .env.production.local

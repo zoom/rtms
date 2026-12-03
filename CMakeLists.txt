@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25.1)
-project(rtms VERSION 1.1.0 LANGUAGES CXX)
+project(rtms VERSION 1.2.0 LANGUAGES CXX)
 
 # ===== Build settings =====
 set(CMAKE_CXX_STANDARD 20)
@@ -39,6 +39,10 @@ message(STATUS "Building for ${RTMS_PLATFORM}-${RTMS_ARCH}")
 set(RTMS_SOURCE_DIR "${CMAKE_SOURCE_DIR}/src")
 set(RTMS_LIB_DIR "${CMAKE_SOURCE_DIR}/lib")
 set(RTMS_PLATFORM_LIB_DIR "${RTMS_LIB_DIR}/${RTMS_PLATFORM}-${RTMS_ARCH}")
+# Headers are per-platform: Linux and macOS may ship different SDK releases
+# whose headers are NOT ABI-compatible (struct layouts and vtables differ).
+# lib/include is the legacy shared location, kept as a fallback.
+set(RTMS_PLATFORM_INCLUDE_DIR "${RTMS_PLATFORM_LIB_DIR}/include")
 set(RTMS_INCLUDE_DIR "${RTMS_LIB_DIR}/include")
 
 set(RTMS_OUTPUT_DIR "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}")
@@ -56,17 +60,59 @@ set(RTMS_SEARCH_PATHS
 )
 
 # ===== Locate library and headers =====
-find_path(RTMS_HEADER_DIR
-  NAMES rtms_sdk.h rtms_common.h
-  PATHS ${RTMS_INCLUDE_DIR} ${RTMS_SEARCH_PATHS}
-  DOC "RTMS SDK headers"
-)
+# 1.1.x cached these find results, and an existing cache entry turns a NO_CACHE
+# find_* into a no-op, which would pin a stale SDK (e.g. legacy lib/include
+# headers next to a new library). Drop the 1.1 defaults; explicit overrides go
+# through -DRTMS_SDK_INCLUDE_DIR / -DRTMS_SDK_LIBRARY (a custom cached
+# RTMS_HEADER_DIR from 1.1 is honoured as RTMS_SDK_INCLUDE_DIR).
+if(DEFINED CACHE{RTMS_HEADER_DIR})
+  get_filename_component(_rtms_cached_hdr "$CACHE{RTMS_HEADER_DIR}" ABSOLUTE)
+  get_filename_component(_rtms_legacy_hdr "${RTMS_INCLUDE_DIR}" ABSOLUTE)
+  if(NOT RTMS_SDK_INCLUDE_DIR AND NOT _rtms_cached_hdr STREQUAL _rtms_legacy_hdr
+     AND NOT _rtms_cached_hdr MATCHES "RTMS_HEADER_DIR-NOTFOUND")
+    set(RTMS_SDK_INCLUDE_DIR "$CACHE{RTMS_HEADER_DIR}")
+    message(STATUS "Using cached RTMS_HEADER_DIR=$CACHE{RTMS_HEADER_DIR} as RTMS_SDK_INCLUDE_DIR")
+  endif()
+  unset(RTMS_HEADER_DIR CACHE)
+endif()
+if(DEFINED CACHE{RTMS_LIBRARY})
+  unset(RTMS_LIBRARY CACHE)
+endif()
 
-find_library(RTMS_LIBRARY
-  NAMES librtmsdk.so.0 librtms_sdk.dylib
-  PATHS ${RTMS_SEARCH_PATHS}
-  DOC "RTMS SDK library"
-)
+# RTMS_SDK_INCLUDE_DIR may be passed explicitly (-DRTMS_SDK_INCLUDE_DIR=...).
+# Otherwise search without caching: a cached header path survives SDK swaps and
+# would silently pair new headers with an old library (or vice versa).
+if(RTMS_SDK_INCLUDE_DIR)
+  set(RTMS_HEADER_DIR "${RTMS_SDK_INCLUDE_DIR}")
+else()
+  find_path(RTMS_HEADER_DIR
+    NAMES rtms_sdk.h
+    PATHS ${RTMS_PLATFORM_INCLUDE_DIR} ${RTMS_INCLUDE_DIR} ${RTMS_SEARCH_PATHS}
+    NO_DEFAULT_PATH
+    NO_CACHE
+    DOC "RTMS SDK headers"
+  )
+endif()
+
+# Platform-specific names only: a stale Linux .so left in build/ by a Docker
+# build must never be picked up on macOS. NAMES_PER_DIR makes the platform lib
+# dir win over later search paths; NO_CACHE avoids pinning a stale SDK.
+if(APPLE)
+  set(RTMS_LIBRARY_NAMES librtms_sdk.dylib librtmsdk.dylib)
+else()
+  set(RTMS_LIBRARY_NAMES librtmsdk.so.0)
+endif()
+if(RTMS_SDK_LIBRARY)
+  set(RTMS_LIBRARY "${RTMS_SDK_LIBRARY}")
+else()
+  find_library(RTMS_LIBRARY
+    NAMES ${RTMS_LIBRARY_NAMES}
+    NAMES_PER_DIR
+    PATHS ${RTMS_SEARCH_PATHS}
+    NO_CACHE
+    DOC "RTMS SDK library"
+  )
+endif()
 
 # ===== Test-only build option =====
 # When RTMS_BUILD_TESTS=ON the SDK binary is replaced by tests/mock_sdk.cpp,
@@ -89,6 +135,74 @@ get_filename_component(RTMS_LIB_DIR ${RTMS_LIBRARY} DIRECTORY)
 message(STATUS "Found RTMS library: ${RTMS_LIBRARY} (${RTMS_LIB_FILENAME})")
 message(STATUS "Found RTMS headers: ${RTMS_HEADER_DIR}")
 
+# ===== SDK API detection =====
+# The options-API SDK adds rtms_sdk::set_option() (SRT, protobuf, ALE), on_chat_data
+# and rtms_metadata::channel_id, and removes the 'ale' argument from config().
+# Detect which API the headers expose so one wrapper source builds against both.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_INCLUDES "${RTMS_HEADER_DIR}")
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)   # compile-only probe
+unset(RTMS_SDK_OPTIONS_PROBE CACHE)                 # re-probe every configure
+check_cxx_source_compiles([=[
+  #include "rtms_sdk.h"
+  int rtms_probe(rtms_sdk* sdk, rtms_metadata* md) {
+    int value = 1;
+    const char* channel = md->channel_id;
+    (void)channel;
+    return sdk->set_option(RTMS_FEATURE_OPT_ALE, &value);
+  }
+]=] RTMS_SDK_OPTIONS_PROBE)
+unset(CMAKE_REQUIRED_INCLUDES)
+unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+if(RTMS_SDK_OPTIONS_PROBE)
+  set(RTMS_SDK_HAS_OPTIONS 1)
+  message(STATUS "RTMS SDK API: options (set_option, SRT/protobuf, chat, channel_id)")
+else()
+  set(RTMS_SDK_HAS_OPTIONS 0)
+  message(STATUS "RTMS SDK API: config with ALE argument (no set_option/chat/channel_id)")
+endif()
+add_compile_definitions(RTMS_SDK_HAS_OPTIONS=${RTMS_SDK_HAS_OPTIONS})
+
+# ===== Header/library consistency check =====
+# Mismatched headers and library compile and link fine but crash at runtime
+# (shifted vtable slots, moved struct offsets). Neither toolchain catches it, so
+# compare the headers' API generation with the symbols the library exports.
+if(RTMS_LIBRARY AND NOT RTMS_BUILD_TESTS)
+  find_program(RTMS_NM_TOOL NAMES nm llvm-nm HINTS "${CMAKE_NM}")
+  if(RTMS_NM_TOOL)
+    execute_process(
+      COMMAND ${RTMS_NM_TOOL} -D --defined-only ${RTMS_LIBRARY}
+      OUTPUT_VARIABLE RTMS_LIB_SYMBOLS ERROR_QUIET RESULT_VARIABLE RTMS_NM_RESULT)
+    if(NOT RTMS_NM_RESULT EQUAL 0 OR RTMS_LIB_SYMBOLS STREQUAL "")
+      execute_process(
+        COMMAND ${RTMS_NM_TOOL} -g ${RTMS_LIBRARY}
+        OUTPUT_VARIABLE RTMS_LIB_SYMBOLS ERROR_QUIET RESULT_VARIABLE RTMS_NM_RESULT)
+    endif()
+    if(RTMS_NM_RESULT EQUAL 0 AND NOT RTMS_LIB_SYMBOLS STREQUAL "")
+      # rtms_sdk::set_option(int, void*) exists only in options-API libraries.
+      string(FIND "${RTMS_LIB_SYMBOLS}" "ZN8rtms_sdk10set_optionEiPv" RTMS_SET_OPTION_POS)
+      if(RTMS_SET_OPTION_POS GREATER_EQUAL 0)
+        set(RTMS_LIB_HAS_OPTIONS 1)
+      else()
+        set(RTMS_LIB_HAS_OPTIONS 0)
+      endif()
+      if(NOT RTMS_LIB_HAS_OPTIONS EQUAL RTMS_SDK_HAS_OPTIONS)
+        message(FATAL_ERROR
+          "RTMS SDK headers and library are from different SDK releases.\n"
+          "  headers: ${RTMS_HEADER_DIR} (options API: ${RTMS_SDK_HAS_OPTIONS})\n"
+          "  library: ${RTMS_LIBRARY} (options API: ${RTMS_LIB_HAS_OPTIONS})\n"
+          "Re-fetch a matching SDK (node scripts/check-deps.js --force), remove legacy lib/include headers "
+          "if present, and delete build/ to clear cached SDK paths.")
+      endif()
+      message(STATUS "RTMS SDK headers and library match (options API: ${RTMS_SDK_HAS_OPTIONS})")
+    else()
+      message(WARNING "Could not inspect ${RTMS_LIBRARY} with ${RTMS_NM_TOOL}; skipping header/library consistency check")
+    endif()
+  else()
+    message(WARNING "nm not found; skipping RTMS SDK header/library consistency check")
+  endif()
+endif()
+
 # ===== Set up includes =====
 include_directories(${RTMS_HEADER_DIR})
 include_directories(${CMAKE_JS_INC})
@@ -97,6 +211,8 @@ include_directories(${CMAKE_JS_INC})
 file(GLOB RTMS_CORE_SOURCES
   "${RTMS_SOURCE_DIR}/rtms.h"
   "${RTMS_SOURCE_DIR}/rtms.cpp"
+  "${RTMS_SOURCE_DIR}/rtms_log.h"
+  "${RTMS_SOURCE_DIR}/rtms_log.cpp"
 )
 
 # Find all .framework directories
@@ -209,12 +325,16 @@ if(DEFINED CMAKE_JS_VERSION)
   endif()
 
     
-  add_custom_command(
-    TARGET ${PROJECT_NAME} POST_BUILD
+  # TypeScript is compiled by its own always-run target. As a POST_BUILD step
+  # of the native target it only ran when rtms.node relinked, so TS-only
+  # changes (index.ts / rtms.d.ts) silently kept a stale build/Release/index.js.
+  add_custom_target(${PROJECT_NAME}_tsc ALL
     COMMAND tsc --outDir ${RTMS_OUTPUT_DIR}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     COMMENT "Compiling TypeScript files"
+    VERBATIM
   )
+  add_dependencies(${PROJECT_NAME}_tsc ${PROJECT_NAME})
 
 # ===== Python binding target =====
 elseif(DEFINED SKBUILD_PROJECT_NAME)
@@ -322,14 +442,23 @@ if(RTMS_BUILD_TESTS)
 
   add_executable(rtms_tests
     "${RTMS_SOURCE_DIR}/rtms.cpp"
-    "${CMAKE_SOURCE_DIR}/tests/cpp/mock_sdk.cpp"
-    "${CMAKE_SOURCE_DIR}/tests/cpp/test_cpp_wrapper.cpp"
+    "${RTMS_SOURCE_DIR}/rtms_log.cpp"
+    "${CMAKE_SOURCE_DIR}/tests/unit/cpp/mock_sdk.cpp"
+    "${CMAKE_SOURCE_DIR}/tests/unit/cpp/test_cpp_wrapper.cpp"
+    "${CMAKE_SOURCE_DIR}/tests/unit/cpp/test_sdk_options.cpp"
   )
+
+  # Optional AddressSanitizer + UBSan (catches leaks such as #130 on Linux).
+  option(RTMS_TESTS_SANITIZE "Build C++ tests with ASan/UBSan" OFF)
+  if(RTMS_TESTS_SANITIZE)
+    target_compile_options(rtms_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(rtms_tests PRIVATE -fsanitize=address,undefined)
+  endif()
 
   target_include_directories(rtms_tests PRIVATE
     ${RTMS_HEADER_DIR}
     ${RTMS_SOURCE_DIR}
-    "${CMAKE_SOURCE_DIR}/tests/cpp"
+    "${CMAKE_SOURCE_DIR}/tests/unit/cpp"
   )
 
   target_compile_features(rtms_tests PRIVATE cxx_std_20)

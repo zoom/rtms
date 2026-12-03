@@ -42,15 +42,16 @@ task <action>:<lang>:<platform>
   - Build orchestration tool
   - Install: `brew install go-task` (macOS) or see https://taskfile.dev/installation/
   - Check version: `task --version`
-- **Node.js** >= 20.3.0 (Node.js 24 LTS recommended)
-  - Minimum: 20.3.0 (for N-API v9 support, EOL April 2026)
-  - Recommended: 24.x LTS (current LTS, Krypton)
-  - Also supported: 22.x LTS (previous LTS, Jod)
-  - Note: Node.js 18.x is EOL (April 2025) and no longer supported
+- **Node.js** 22.20.0+ or 24.5.0+ (Node.js 26 LTS recommended)
+  - Minimum: 22.20.0 (Maintenance LTS "Jod", EOL April 2027). On the 24 line, 24.5.0. On Linux the RTMS SDK needs a Node.js that bundles OpenSSL 3.5+; older ones crash in the SDK's initialization, so `join()` refuses them
+  - Recommended: 26.x (Active LTS "Lithium", since 2026-10-28)
+  - Also supported: 24.x (Maintenance LTS "Krypton", EOL April 2028)
+  - Note: Node.js 20.x is EOL (April 2026) and no longer supported
   - Check version: `node --version`
-- **Python** 3.10+ with pip
-  - Minimum: 3.10 (EOL Oct 2026)
-  - Recommended: 3.12 or 3.13 (latest stable versions)
+- **Python** 3.11+ with pip
+  - Minimum: 3.11 (EOL Oct 2027)
+  - Recommended: 3.14 or 3.15 (latest stable versions)
+  - Note: Python 3.10 is EOL (Oct 2026) and no longer supported
   - Check version: `python3 --version`
 - **CMake** 3.25+
   - Check version: `cmake --version`
@@ -67,12 +68,48 @@ pip install build twine wheel
 
 ### Access to Zoom RTMS C SDK
 
-The SDK library files must be placed in:
-- `lib/darwin-arm64/` - macOS libraries
-- `lib/linux-x64/` - Linux libraries
-- `lib/include/` - Header files
+`task setup` (`node scripts/check-deps.js`) downloads the **pinned** SDK release
+for the current platform from [zoom/rtms-sdk-cpp](https://github.com/zoom/rtms-sdk-cpp)
+and installs it per platform:
 
-**Note:** These files are .gitignored and must be manually obtained from Zoom.
+- `lib/darwin-arm64/` - macOS libraries, headers in `lib/darwin-arm64/include/`
+- `lib/linux-x64/` - Linux libraries, headers in `lib/linux-x64/include/`
+- `lib/<platform>/SDK_RELEASE` - stamp with the installed release tag
+- `lib/include/` - legacy shared header location (fallback only)
+
+Headers are per-platform because Linux and macOS can ship **different SDK
+releases whose headers are not ABI-compatible** (Linux uses `linux-1.0.6`,
+macOS uses `macos-1.0.4`). CMake refuses to build if the headers and library
+come from different releases. These files are .gitignored.
+
+#### SDK pinning
+
+The pinned releases live in `package.json`:
+
+```json
+"rtmsSdk": {
+  "linux":  { "release": "linux-1.0.6", "sha256": "<asset sha256>" },
+  "darwin": { "release": "macos-1.0.4", "sha256": "<asset sha256>" }
+}
+```
+
+- The downloaded archive is verified against GitHub's published asset digest
+  and against `sha256` when present.
+- `RTMS_SDK_RELEASE=<tag>` overrides the pin for one run;
+  `RTMS_SDK_RELEASE=latest` uses the newest non-prerelease for the platform.
+- A manually installed SDK (files present, no `SDK_RELEASE` stamp) is never
+  overwritten; use `node scripts/check-deps.js --force` to replace it.
+
+#### Adopting a new SDK release
+
+1. Publish the SDK to `zoom/rtms-sdk-cpp` as a `linux-*` / `macos-*` release
+   with the usual archive layout (`h/` headers + library). A release may be
+   marked **prerelease**: pinned tags are fetched directly, and unpinned
+   (`latest`) builds ignore prereleases.
+2. Update the pin (`release` + `sha256` from
+   `gh api repos/zoom/rtms-sdk-cpp/releases/tags/<tag> --jq '.assets[0].digest'`).
+3. `node scripts/check-deps.js --force`, then build and run `task test:cpp`
+   (`SANITIZE=ON` recommended) and the bindings' tests on both platforms.
 
 ## Authentication & Credentials
 
@@ -153,6 +190,17 @@ There are two main workflows:
 - **workflow_call**: Called from main.yml after version change detected
 - **Manual trigger** via workflow_dispatch
 
+> **Release by pushing the `js-v*` / `py-v*` tag.** Merging a version bump to
+> `main` runs `publish.yml` as a **dry run** only (version validation, artifact
+> checks, `npm publish --dry-run`, `twine check`). It cannot publish: npm and
+> PyPI Trusted Publishing are registered for `publish.yml` running as a
+> top-level workflow, and a `workflow_call` from `main.yml` presents the
+> caller's identity.
+>
+> `task publish:js` (used by the publish job) **fails** if any platform's
+> prebuild is missing from the `v<version>` GitHub release after upload, so
+> npm can't be published without a binary for macOS or Linux.
+
 ### Build-First Architecture
 
 The CI/CD uses a "build once, test many times" architecture:
@@ -165,10 +213,10 @@ BUILD PHASE (parallel)
 └── build-nodejs-macos          → prebuilds-darwin artifact
                                      ↓
 TEST PHASE (parallel, uses artifacts)
-├── test-python-linux (3.10, 3.11, 3.12, 3.13)
-├── test-python-macos (3.10, 3.13)
-├── test-nodejs-linux (20.3.0, 24.x)
-└── test-nodejs-macos (24.x)
+├── test-python-linux (3.11, 3.12, 3.13, 3.14, 3.15)
+├── test-python-macos (3.11, 3.15)
+├── test-nodejs-linux (22.20.0, 22.x, 24.x, 26.x)
+└── test-nodejs-macos (22.x, 26.x)
                                      ↓
 VERSION CHECK (on main branch only)
 └── check-version-change
@@ -192,19 +240,19 @@ PUBLISH PHASE (if version changed)
 
 | Job | Platform | Output |
 |-----|----------|--------|
-| `build-python-wheels-linux` | ubuntu-latest | `wheels-linux` (4 wheels for Python 3.10-3.13) |
-| `build-python-wheels-macos` | macos-latest | `wheels-darwin` (4 wheels for Python 3.10-3.13) |
-| `build-nodejs-linux` | ubuntu-latest | `prebuilds-linux` (prebuilds for N-API 9+10) |
+| `build-python-wheels-linux` | ubuntu-latest | `wheels-linux` (5 wheels for Python 3.11-3.15) |
+| `build-python-wheels-macos` | macos-latest | `wheels-darwin` (5 wheels for Python 3.11-3.15) |
+| `build-nodejs-linux` | ubuntu-latest, `node:26-bookworm` container | `prebuilds-linux` (prebuilds for N-API 9+10; checked to need at most glibc 2.34 / GLIBCXX 3.4.29) |
 | `build-nodejs-macos` | macos-latest | `prebuilds-darwin` (prebuilds for N-API 9+10) |
 
 #### Test Jobs (run after build, download artifacts)
 
 | Job | Matrix | Description |
 |-----|--------|-------------|
-| `test-python-linux` | Python 3.10, 3.11, 3.12, 3.13 | Tests pre-built Linux wheels |
-| `test-python-macos` | Python 3.10, 3.13 | Tests pre-built macOS wheels |
-| `test-nodejs-linux` | Node 20.3.0, 24.x | Tests pre-built Linux prebuilds |
-| `test-nodejs-macos` | Node 24.x | Tests pre-built macOS prebuilds |
+| `test-python-linux` | Python 3.11, 3.12, 3.13, 3.14, 3.15 | Tests pre-built Linux wheels |
+| `test-python-macos` | Python 3.11, 3.15 | Tests pre-built macOS wheels |
+| `test-nodejs-linux` | Node 22.20.0, 22.x, 24.x, 26.x | Tests pre-built Linux prebuilds (22.20.0 is the minimum) |
+| `test-nodejs-macos` | Node 22.x, 26.x | Tests pre-built macOS prebuilds |
 
 #### Version Check Job (main branch only)
 
@@ -570,7 +618,7 @@ vim pyproject.toml  # Change "version" to "1.0.1"
 ## [1.0.1] - 2026-01-XX
 
 ### Changed
-- Build wheels for Python 3.10-3.13 using cibuildwheel
+- Build wheels for Python 3.11-3.15 using cibuildwheel
 - Support darwin-arm64 and linux-x64
 
 ### Fixed
@@ -601,8 +649,8 @@ git push origin py-v1.0.1
 Workflow automatically:
 - Detects language (python) and version (1.0.1)
 - Validates version matches pyproject.toml
-- Builds wheels for Python 3.10, 3.11, 3.12, 3.13
-- Builds for darwin-arm64 and linux-x64 (**8 total wheels**)
+- Builds wheels for Python 3.11, 3.12, 3.13, 3.14, 3.15
+- Builds for darwin-arm64 and linux-x64 (**10 total wheels**)
 - Runs `import rtms` test for each wheel
 - Applies auditwheel repair for Linux wheels
 
@@ -613,7 +661,7 @@ Same approval process as Node.js (see above).
 **Step 8: Automatic publishing**
 
 After approval:
-- Publishes all 8 wheels to PyPI
+- Publishes all 10 wheels to PyPI
 - Creates GitHub Release
 
 **Step 9: Verify deployment**
@@ -624,10 +672,11 @@ pip search rtms
 # Or visit: https://pypi.org/project/rtms/
 
 # Test installation (try different Python versions)
-python3.10 -m pip install rtms
 python3.11 -m pip install rtms
 python3.12 -m pip install rtms
 python3.13 -m pip install rtms
+python3.14 -m pip install rtms
+python3.15 -m pip install rtms
 
 # Test import
 python -c "import rtms; print(rtms.__version__)"
@@ -831,7 +880,7 @@ GitHub automatically cancels after timeout. You can:
 | **Trigger** | Run `task publish:js` | Push git tag |
 | **Build artifacts** | Manual `task prebuild:js` | Automatic (CI builds all) |
 | **Multi-platform** | Run on each platform | Automatic (matrix build) |
-| **Python versions** | One at a time | All 8 wheels at once |
+| **Python versions** | One at a time | All 10 wheels at once |
 | **Validation** | Manual checks | Automatic validation |
 | **Approval** | None | Manual approval gate |
 | **Rollback** | No safety net | Reject before publish |
@@ -926,7 +975,7 @@ task publish:js:linux     # Uploads N-API 9 + 10 for linux-x64
 - Creates a GitHub release (if not exists) tagged with package version
 - Uploads all 4 `.tar.gz` prebuild files to the release
 - When users run `npm install @zoom/rtms`, the install script downloads the appropriate prebuild for their platform and Node.js version
-- Node.js 20.x uses N-API v9, Node.js 22.x and 24.x use N-API v10
+- Supported Node.js versions (22.20.0+, 24.5.0+, 26) load the N-API v10 prebuild; the v9 prebuild is still published
 
 ### Step 4: Publish to npm
 
@@ -987,8 +1036,8 @@ When building for Linux (`task build:py:linux`), the wheel undergoes automatic r
 PyPI requires Linux wheels to use `manylinux` tags to ensure compatibility across different Linux distributions. The manylinux standard limits which system libraries can be dynamically linked.
 
 **Output:** Wheels are created in `dist/py/` directory
-- macOS: `rtms-X.Y.Z-cp310-abi3-macosx_11_0_arm64.whl`
-- Linux: `rtms-X.Y.Z-cp310-abi3-manylinux_2_34_x86_64.whl` (after auditwheel repair)
+- macOS: `rtms-X.Y.Z-cp3XX-cp3XX-macosx_11_0_arm64.whl` (one per Python version, e.g. `cp315-cp315`)
+- Linux: `rtms-X.Y.Z-cp3XX-cp3XX-manylinux_2_34_x86_64.whl` (after auditwheel repair)
 
 ### Step 2: Test on TestPyPI
 
@@ -1283,11 +1332,12 @@ Program terminated with signal SIGSEGV, Segmentation fault.
 #0 napi_module_register_by_symbol(...)
 ```
 
-**Root Cause:** User is running Node.js < 20.3.0
+**Root Cause:** User is running an unsupported Node.js version (older than 22.20.0, or 24.0–24.4)
 
 **Why this happens:**
 - Package uses N-API versions 9 and 10
-- N-API v9 requires Node.js >= 20.3.0 (Node.js 18.x is EOL)
+- This project requires 22.20.0+ or 24.5.0+ (Node.js 20.x is EOL)
+- On Linux, a Node.js that bundles OpenSSL older than 3.5 crashes in the RTMS SDK's initialization; 1.2 checks this in `join()` and throws instead
 - Older versions lack required N-API symbols
 - Results in segfault during module registration
 
@@ -1297,12 +1347,12 @@ Program terminated with signal SIGSEGV, Segmentation fault.
 node --version
 
 # Upgrade to supported version
-nvm install 24         # Recommended: Node.js 24 LTS
-nvm use 24
+nvm install 26         # Recommended: Node.js 26 LTS
+nvm use 26
 
 # Or minimum version
-nvm install 20
-nvm use 20
+nvm install 22
+nvm use 22
 
 # Reinstall package
 rm -rf node_modules package-lock.json
@@ -1313,7 +1363,7 @@ npm install
 1. **Verify `engines` field in package.json:**
    ```json
    "engines": {
-     "node": ">=20.3.0"
+     "node": "^22.20.0 || >=24.5.0"
    }
    ```
 
@@ -1326,20 +1376,20 @@ npm install
 
 3. **Build prebuilds with supported Node.js version:**
    ```bash
-   # Use Node.js 20.3.0+ for building
-   node --version  # Should show 20.3.0+
+   # Build with the current Active LTS (26.x)
+   node --version  # Should show v26.x
    task prebuild:js
    ```
 
 4. **Test on minimum version before publishing:**
    ```bash
-   nvm use 20.3.0
+   nvm use 22.20.0  # oldest supported
    npm install
    node -e "require('@zoom/rtms')"  # Should load without crashing
    ```
 
 **Prevention:**
-- Always build with Node.js >= 20.3.0
+- Always build with the current Active LTS (Node.js 26.x)
 - Test on minimum supported version
 - Keep `engines` field accurate
 - Update CI to test against minimum version
@@ -1462,7 +1512,7 @@ codesign --force --sign - lib/darwin-arm64/*.dylib
 ```
 
 **Linux glibc compatibility:**
-- Wheels require glibc 2.34+ (manylinux_2_34)
+- Wheels require glibc 2.34+ (manylinux_2_34), and so do the Node.js prebuilds (built on Debian 12; `scripts/check-linux-abi.js` fails CI if a prebuild needs more than glibc 2.34 / GLIBCXX 3.4.29)
 - This is required by the Zoom SDK (uses pthread symbols from glibc 2.34)
 - Supported: Ubuntu 22.04+, Debian 12+, RHEL 9+, Fedora 35+
 - Not supported: Ubuntu 20.04, Debian 11, RHEL 8, older distros
