@@ -76,7 +76,7 @@ This command checks:
 ✓ python 3.15.2 (recommended)
 ⚠ cmake 3.25.1 (works, but 3.28 recommended)
 ✓ docker 28.5.2 (recommended)
-✓ Zoom RTMS SDK found (darwin-arm64; headers: lib/darwin-arm64/include; legacy API)
+✓ Zoom RTMS SDK found (darwin-arm64; headers: lib/darwin-arm64/include; no options API)
 
 ✓ All requirements met!
 ```
@@ -208,10 +208,10 @@ Ensure that:
 
 ### Automated live probe
 
-`e2e/` contains a live end-to-end probe that creates a real meeting, starts it in your
+`tests/e2e/` contains a live end-to-end probe that creates a real meeting, starts it in your
 Zoom desktop client, joins browser bots that send audio, video, chat and screen share, and
 checks what both bindings receive on macOS and Linux. It needs a Zoom account set up once
-(see [e2e/README.md](e2e/README.md)) and runs on a macOS host:
+(see [tests/e2e/README.md](tests/e2e/README.md)) and runs on a macOS host:
 `task e2e:setup`, `task e2e:preflight`, then `task e2e:smoke` or `task e2e`.
 It is a maintainer tool and is not part of the published packages.
 

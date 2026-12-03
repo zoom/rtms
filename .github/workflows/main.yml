@@ -286,7 +286,7 @@ jobs:
       run: npx tsc
 
     - name: Run Node.js tests
-      run: npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts tests/ts/rtms.v12.test.ts tests/ts/e2e-lib.test.js
+      run: npx jest tests/unit/ts/rtms.test.ts tests/unit/ts/rtms.wrapper.test.ts tests/unit/ts/rtms.v12.test.ts tests/unit/ts/e2e-lib.test.js
 
   # Test Node.js SDK on macOS using pre-built prebuilds
   test-nodejs-macos:
@@ -325,7 +325,7 @@ jobs:
       run: npx tsc
 
     - name: Run Node.js tests
-      run: npx jest tests/ts/rtms.test.ts tests/ts/rtms.wrapper.test.ts tests/ts/rtms.v12.test.ts tests/ts/e2e-lib.test.js
+      run: npx jest tests/unit/ts/rtms.test.ts tests/unit/ts/rtms.wrapper.test.ts tests/unit/ts/rtms.v12.test.ts tests/unit/ts/e2e-lib.test.js
 
   # Integration test: npm pack → install → load (validates end-user install flow)
   test-nodejs-integration-macos:
@@ -352,7 +352,7 @@ jobs:
       run: npm install
 
     - name: Run integration test (npm pack → install → load)
-      run: npx jest tests/ts/pack-install.test.js --testTimeout=120000
+      run: npx jest tests/unit/ts/pack-install.test.js --testTimeout=120000
 
   # Test Python SDK on Linux using pre-built wheels
   test-python-linux:
@@ -396,7 +396,7 @@ jobs:
       run: pip install pytest python-dotenv
 
     - name: Run Python tests
-      run: pytest tests/py/test_rtms.py tests/py/test_v12.py -v
+      run: pytest tests/unit/py/test_rtms.py tests/unit/py/test_v12.py -v
 
   # Test Python SDK on macOS using pre-built wheels
   test-python-macos:
@@ -440,7 +440,7 @@ jobs:
       run: pip install pytest python-dotenv
 
     - name: Run Python tests
-      run: pytest tests/py/test_rtms.py tests/py/test_v12.py -v
+      run: pytest tests/unit/py/test_rtms.py tests/unit/py/test_v12.py -v
 
   # ============================================================================
   # VERSION CHECK & PUBLISH TRIGGERS

@@ -48,8 +48,6 @@ scripts/**/*
 
 !tests/**/*.py
 !tests/**/*.js
-!e2e/**/*.js
-!e2e/**/*.py
 
 # MacOS
 .DS_Store
@@ -244,6 +242,7 @@ web_modules/
 
 # dotenv environment variable files
 .env
+.env.test
 .env.development
 .env.development.local
 .env.test.local

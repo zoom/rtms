@@ -136,8 +136,8 @@ message(STATUS "Found RTMS library: ${RTMS_LIBRARY} (${RTMS_LIB_FILENAME})")
 message(STATUS "Found RTMS headers: ${RTMS_HEADER_DIR}")
 
 # ===== SDK API detection =====
-# The 2026-11 SDK added rtms_sdk::set_option() (SRT, protobuf, ALE), on_chat_data
-# and rtms_metadata::channel_id, and removed the 'ale' argument from config().
+# The options-API SDK adds rtms_sdk::set_option() (SRT, protobuf, ALE), on_chat_data
+# and rtms_metadata::channel_id, and removes the 'ale' argument from config().
 # Detect which API the headers expose so one wrapper source builds against both.
 include(CheckCXXSourceCompiles)
 set(CMAKE_REQUIRED_INCLUDES "${RTMS_HEADER_DIR}")
@@ -159,7 +159,7 @@ if(RTMS_SDK_OPTIONS_PROBE)
   message(STATUS "RTMS SDK API: options (set_option, SRT/protobuf, chat, channel_id)")
 else()
   set(RTMS_SDK_HAS_OPTIONS 0)
-  message(STATUS "RTMS SDK API: legacy (config with ALE argument; no set_option/chat/channel_id)")
+  message(STATUS "RTMS SDK API: config with ALE argument (no set_option/chat/channel_id)")
 endif()
 add_compile_definitions(RTMS_SDK_HAS_OPTIONS=${RTMS_SDK_HAS_OPTIONS})
 
@@ -443,9 +443,9 @@ if(RTMS_BUILD_TESTS)
   add_executable(rtms_tests
     "${RTMS_SOURCE_DIR}/rtms.cpp"
     "${RTMS_SOURCE_DIR}/rtms_log.cpp"
-    "${CMAKE_SOURCE_DIR}/tests/cpp/mock_sdk.cpp"
-    "${CMAKE_SOURCE_DIR}/tests/cpp/test_cpp_wrapper.cpp"
-    "${CMAKE_SOURCE_DIR}/tests/cpp/test_sdk_options.cpp"
+    "${CMAKE_SOURCE_DIR}/tests/unit/cpp/mock_sdk.cpp"
+    "${CMAKE_SOURCE_DIR}/tests/unit/cpp/test_cpp_wrapper.cpp"
+    "${CMAKE_SOURCE_DIR}/tests/unit/cpp/test_sdk_options.cpp"
   )
 
   # Optional AddressSanitizer + UBSan (catches leaks such as #130 on Linux).
@@ -458,7 +458,7 @@ if(RTMS_BUILD_TESTS)
   target_include_directories(rtms_tests PRIVATE
     ${RTMS_HEADER_DIR}
     ${RTMS_SOURCE_DIR}
-    "${CMAKE_SOURCE_DIR}/tests/cpp"
+    "${CMAKE_SOURCE_DIR}/tests/unit/cpp"
   )
 
   target_compile_features(rtms_tests PRIVATE cxx_std_20)

@@ -57,7 +57,7 @@ sdist.include = [
     "/README.md",
 ]
 # The live E2E probe is a maintainer tool, never part of a package
-sdist.exclude = ["e2e/"]
+sdist.exclude = ["tests/e2e/"]
 
 # Platform-specific settings
 # scikit-build-core will automatically detect platform and set appropriate wheel tags

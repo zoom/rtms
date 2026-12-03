@@ -1,5 +1,5 @@
 {
-  "_comment": "Golden vectors for Zoom webhook signature verification (x-zm-signature = 'v0=' + HMAC-SHA256(secret, 'v0:' + timestamp + ':' + rawBody)). Shared by tests/ts and tests/py. Use toleranceSeconds=0 (timestamp is fixed).",
+  "_comment": "Golden vectors for Zoom webhook signature verification (x-zm-signature = 'v0=' + HMAC-SHA256(secret, 'v0:' + timestamp + ':' + rawBody)). Shared by tests/unit/ts, tests/unit/py and the tests/e2e probe. Use toleranceSeconds=0 (timestamp is fixed).",
   "secret": "test-webhook-secret-123",
   "signatures": [
     {
