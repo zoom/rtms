@@ -156,6 +156,39 @@ class TestChat:
         assert rtms.Client().enable_chat(True) is None
 
 
+class TestJsonMode:
+    def test_disabled_accepted_everywhere(self):
+        c = rtms.Client()
+        assert c.set_json_mode(False) is None
+        assert c.setJsonMode(False) is None
+
+    def test_enable_follows_sdk_features(self):
+        c = rtms.Client()
+        if HAS_SDK_OPTIONS:
+            assert c.set_json_mode(True) is None
+        else:
+            with pytest.raises(Exception, match='not supported by the RTMS SDK on this platform'):
+                c.set_json_mode(True)
+
+    def test_json_callbacks_return_none(self):
+        c = rtms.Client()
+        assert c.on_audio_data_json(lambda *a: None) is None
+        assert c.onAudioDataJson(lambda *a: None) is None
+        assert c.on_chat_data_json(lambda *a: None) is None
+        assert c.onChatDataJson(lambda *a: None) is None
+
+    def test_json_callbacks_work_with_decorator(self):
+        c = rtms.Client()
+
+        @c.on_audio_data_json
+        def _(data, timestamp, json):
+            pass
+
+        @c.on_chat_data_json
+        def _(data, timestamp, json):
+            pass
+
+
 # ============================================================================
 # Event subscriptions (ZSEE-210961) and native logging
 # ============================================================================

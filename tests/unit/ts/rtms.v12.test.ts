@@ -160,6 +160,39 @@ describe('v1.2 features — real built module', () => {
     });
   });
 
+  describe('JSON mode', () => {
+    test('setJsonMode(false) is accepted everywhere; setJsonMode(true) follows SdkFeatures', () => {
+      const r = evalModule(`
+        const c = new rtms.Client();
+        const res = { off: c.setJsonMode(false), f: rtms.SdkFeatures.SET_OPTION };
+        try { res.on = c.setJsonMode(true); } catch (e) { res.on = e.message; }
+        out(res);
+      `);
+      expect(r.off).toBe(true);
+      if (r.f) {
+        expect(r.on).toBe(true);
+      } else {
+        expect(r.on).toMatch(/not supported by the RTMS SDK on this platform/);
+      }
+    });
+
+    test('setJsonMode rejects non-boolean arguments', () => {
+      const r = evalModule(`
+        try { new rtms.Client().setJsonMode(1); out('no error'); } catch (e) { out(e.message); }
+      `);
+      expect(r).toMatch(/Boolean argument expected/);
+    });
+
+    test('onAudioDataJson/onChatDataJson report platform support', () => {
+      const r = evalModule(`
+        const c = new rtms.Client();
+        out({ audio: c.onAudioDataJson(() => {}), chat: c.onChatDataJson(() => {}), f: rtms.SdkFeatures.SET_OPTION });
+      `);
+      expect(r.audio).toBe(r.f === 1);
+      expect(r.chat).toBe(r.f === 1);
+    });
+  });
+
   // --------------------------------------------------------------------------
   describe('Polling lifecycle (#131, #103)', () => {
     test('Client accepts { pollInterval } and rejects invalid values', () => {

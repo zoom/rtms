@@ -1761,6 +1761,15 @@ class Client extends nativeRtms.Client {
     return super.setApplicationLayerEncryption(enable);
   }
 
+  setJsonMode(enable: boolean): boolean {
+    Logger.debug('client', `Setting JSON mode: ${enable}`);
+    try {
+      return super.setJsonMode(enable);
+    } finally {
+      drainNativeLogs();
+    }
+  }
+
   /**
    * Register a callback for meeting chat messages.
    *
@@ -1769,6 +1778,18 @@ class Client extends nativeRtms.Client {
    */
   onChatData(callback: (buffer: Buffer, size: number, timestamp: number, metadata: any) => void): boolean {
     const supported = super.onChatData(callback);
+    drainNativeLogs();
+    return supported;
+  }
+
+  onAudioDataJson(callback: (buffer: Buffer, timestamp: number, json: string) => void): boolean {
+    const supported = super.onAudioDataJson(callback);
+    drainNativeLogs();
+    return supported;
+  }
+
+  onChatDataJson(callback: (buffer: Buffer, timestamp: number, json: string) => void): boolean {
+    const supported = super.onChatDataJson(callback);
     drainNativeLogs();
     return supported;
   }

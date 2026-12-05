@@ -181,6 +181,15 @@ TEST_CASE("Options must be set before join()", "[client][options]") {
     }
     CHECK_THROWS_AS(c.setMessageFormat(1), Exception);
     CHECK_THROWS_AS(c.setApplicationLayerEncryption(true), Exception);
+    CHECK_THROWS_AS(c.setJsonMode(true), Exception);
+}
+
+TEST_CASE("setJsonMode(false) is accepted on every platform", "[client][options][json-mode]") {
+    Reset _;
+    Client c;
+    CHECK_FALSE(c.jsonMode());
+    REQUIRE_NOTHROW(c.setJsonMode(false));
+    CHECK_FALSE(c.jsonMode());
 }
 
 #if RTMS_SDK_HAS_OPTIONS
@@ -267,6 +276,17 @@ TEST_CASE("Legacy SDK: SRT and protobuf report 'not supported on this platform'"
     }
     CHECK_THROWS_WITH(c.setMessageFormat(static_cast<int>(MESSAGE_FORMAT::PROTOBUF)),
                       ContainsSubstring("not supported by the RTMS SDK on this platform"));
+    CHECK_THROWS_WITH(c.setJsonMode(true),
+                      ContainsSubstring("not supported by the RTMS SDK on this platform"));
+    CHECK_FALSE(c.jsonMode());
+}
+
+TEST_CASE("Legacy SDK: JSON callbacks return false and warn", "[client][options][json-mode][legacy]") {
+    Reset _;
+    Client c;
+    CHECK_FALSE(c.setOnAudioDataJson([](const vector<uint8_t>&, uint64_t, const string&) {}));
+    CHECK_FALSE(c.setOnChatDataJson([](const vector<uint8_t>&, uint64_t, const string&) {}));
+    CHECK(anyRecordContains(log::drain(), log::Level::Warn, "is not supported by the RTMS SDK on this platform"));
 }
 
 #endif
@@ -277,6 +297,112 @@ TEST_CASE("SDK capability queries match the build", "[client][capabilities]") {
     CHECK(Client::sdkSupportsChannelId() == (RTMS_SDK_HAS_OPTIONS != 0));
     CHECK(std::string(Client::platformName()).size() > 0);
 }
+
+
+#if RTMS_SDK_HAS_OPTIONS
+
+TEST_CASE("Default path still configures through config()", "[client][config][json-mode][sdk-options]") {
+    Reset _;
+    Client c;
+    c.setOnAudioData([](const vector<uint8_t>&, uint64_t, const Metadata&) {});
+    joinClient(c);
+    CHECK(g_mock_state.config_calls > 0);
+    CHECK(g_mock_state.config_json_calls == 0);
+    CHECK(std::find(g_mock_state.call_log.begin(), g_mock_state.call_log.end(), "config_json") == g_mock_state.call_log.end());
+}
+
+TEST_CASE("JSON mode configures through config_json() with the audio params", "[client][config][json-mode][sdk-options]") {
+    Reset _;
+    Client c;
+    c.setJsonMode(true);
+    CHECK(c.jsonMode());
+    REQUIRE(c.setOnAudioDataJson([](const vector<uint8_t>&, uint64_t, const string&) {}));
+    joinClient(c);
+    CHECK(g_mock_state.config_calls == 0);
+    CHECK(g_mock_state.config_json_calls > 0);
+    CHECK(g_mock_state.last_feature_ids == FEATURE_RTMS_APP);
+    CHECK((g_mock_state.last_media_types & SDK_AUDIO) == SDK_AUDIO);
+    CHECK(g_mock_state.last_config_json ==
+          R"({"audio":{"content_type":2,"codec":4,"sample_rate":3,"channel":2,"data_opt":2,"duration":20,"frame_size":960}})");
+    CHECK(indexOf(g_mock_state.call_log, "config_json") < indexOf(g_mock_state.call_log, "join"));
+}
+
+TEST_CASE("JSON mode with chat only sends an empty media object", "[client][config][json-mode][sdk-options]") {
+    Reset _;
+    Client c;
+    c.setJsonMode(true);
+    REQUIRE(c.setOnChatDataJson([](const vector<uint8_t>&, uint64_t, const string&) {}));
+    joinClient(c);
+    CHECK(g_mock_state.config_calls == 0);
+    CHECK(g_mock_state.config_json_calls > 0);
+    CHECK((g_mock_state.last_media_types & SDK_CHAT) == SDK_CHAT);
+    CHECK(g_mock_state.last_config_json == "{}");
+}
+
+TEST_CASE("on_audio_data_json delivers the payload and json", "[client][callbacks][json-mode][sdk-options]") {
+    Reset _;
+    Client c;
+    std::vector<uint8_t> received;
+    uint64_t received_ts = 0;
+    std::string received_json;
+    c.setJsonMode(true);
+    c.setOnAudioDataJson([&](const vector<uint8_t>& data, uint64_t ts, const string& json) {
+        received = data;
+        received_ts = ts;
+        received_json = json;
+    });
+    joinClient(c);
+
+    unsigned char buf[] = {0x01, 0x02, 0x03};
+    std::string json = R"({"user_id":16778240,"user_name":"Fred"})";
+    mock_trigger_audio_data_json(buf, 3, 999ULL, json.data(), static_cast<int>(json.size()));
+    CHECK(received == std::vector<uint8_t>({0x01, 0x02, 0x03}));
+    CHECK(received_ts == 999ULL);
+    CHECK(received_json == json);
+}
+
+TEST_CASE("on_chat_data_json delivers the payload and json", "[client][callbacks][json-mode][sdk-options]") {
+    Reset _;
+    Client c;
+    std::string received;
+    uint64_t received_ts = 0;
+    std::string received_json;
+    c.setJsonMode(true);
+    c.setOnChatDataJson([&](const vector<uint8_t>& data, uint64_t ts, const string& json) {
+        received.assign(data.begin(), data.end());
+        received_ts = ts;
+        received_json = json;
+    });
+    joinClient(c);
+
+    std::string msg = "hello";
+    std::string json = R"({"message_id":"m1","sender":{"user_id":16778240,"user_name":"Fred"}})";
+    mock_trigger_chat_data_json(reinterpret_cast<unsigned char*>(msg.data()), static_cast<int>(msg.size()), 42,
+                                json.data(), static_cast<int>(json.size()));
+    CHECK(received == msg);
+    CHECK(received_ts == 42);
+    CHECK(received_json == json);
+}
+
+TEST_CASE("JSON callbacks ignore null buffers and null json", "[client][callbacks][json-mode][sdk-options]") {
+    Reset _;
+    Client c;
+    bool called = false;
+    std::string received_json = "unset";
+    c.setOnAudioDataJson([&](const vector<uint8_t>&, uint64_t, const string& json) {
+        called = true;
+        received_json = json;
+    });
+    joinClient(c);
+    mock_trigger_audio_data_json(nullptr, 3, 0, "{}", 2);
+    CHECK_FALSE(called);
+    unsigned char buf[] = {0x01};
+    mock_trigger_audio_data_json(buf, 1, 0, nullptr, 0);
+    CHECK(called);
+    CHECK(received_json.empty());
+}
+
+#endif
 
 // ============================================================================
 // Chat

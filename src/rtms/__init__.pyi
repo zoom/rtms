@@ -607,6 +607,19 @@ class Client:
         """Enable/disable application-layer encryption (camelCase alias)"""
         ...
 
+    def set_json_mode(self, enable: bool) -> None:
+        """
+        Enable/disable JSON mode: media is configured with the SDK's JSON handshake and
+        delivered through on_audio_data_json / on_chat_data_json. Call before join().
+
+        Raises:
+            RTMSException: True when SDK_FEATURES['SET_OPTION'] == 0; after join().
+        """
+        ...
+    def setJsonMode(self, enable: bool) -> None:
+        """Enable/disable JSON mode (camelCase alias)"""
+        ...
+
     def enable_chat(self, enable: bool) -> None:
         """Enable/disable meeting chat data (see SDK_FEATURES['CHAT'])"""
         ...
@@ -686,6 +699,26 @@ class Client:
         """
         ...
     onChatData: Callable  # camelCase alias
+
+    def on_audio_data_json(self, callback: Callable[[bytes, int, str], None]) -> None:
+        """
+        Register an audio JSON-mode callback. Supports executor and async coroutines.
+
+        Requires set_json_mode(True). When JSON mode is not supported by this platform's SDK
+        (SDK_FEATURES['SET_OPTION'] == 0) a warning is logged and the callback never fires.
+        """
+        ...
+    onAudioDataJson: Callable
+
+    def on_chat_data_json(self, callback: Callable[[bytes, int, str], None]) -> None:
+        """
+        Register a chat JSON-mode callback. Supports executor and async coroutines.
+
+        Requires set_json_mode(True). When JSON mode is not supported by this platform's SDK
+        (SDK_FEATURES['SET_OPTION'] == 0) a warning is logged and the callback never fires.
+        """
+        ...
+    onChatDataJson: Callable
 
     def on_leave(self, callback: Callable[[int], None]) -> None:
         """Register leave callback. Polling of this client stops automatically after it returns."""

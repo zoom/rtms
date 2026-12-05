@@ -719,6 +719,28 @@ export type TranscriptDataCallback = (buffer: Buffer, size: number, timestamp: n
 export type ChatDataCallback = (buffer: Buffer, size: number, timestamp: number, metadata: Metadata) => void;
 
 /**
+ * Callback for audio frames in JSON mode
+ *
+ * @param buffer Audio payload as delivered by the SDK
+ * @param timestamp Timestamp from the payload
+ * @param json Server content object for this packet as a JSON string
+ *
+ * @category Callbacks
+ */
+export type AudioDataJsonCallback = (buffer: Buffer, timestamp: number, json: string) => void;
+
+/**
+ * Callback for meeting chat messages in JSON mode
+ *
+ * @param buffer Chat payload as delivered by the SDK
+ * @param timestamp Timestamp from the payload
+ * @param json Server content object for this message as a JSON string
+ *
+ * @category Callbacks
+ */
+export type ChatDataJsonCallback = (buffer: Buffer, timestamp: number, json: string) => void;
+
+/**
  * Alias of {@link DeskshareCallback}
  *
  * @category Callbacks
@@ -863,12 +885,38 @@ export class Client {
   setApplicationLayerEncryption(enable: boolean): boolean;
 
   /**
+   * Enable JSON mode: media is configured with the SDK's JSON handshake and
+   * delivered through {@link onAudioDataJson} / {@link onChatDataJson}.
+   * Must be called before join().
+   *
+   * @throws Error "not supported by the RTMS SDK on this platform" when
+   *   `SdkFeatures.SET_OPTION` is 0
+   */
+  setJsonMode(enable: boolean): boolean;
+
+  /**
    * Register a callback for meeting chat messages
    *
    * @returns false (and logs a warning) when chat is not supported by this
    *   platform's SDK; the callback is stored but never fires
    */
   onChatData(callback: ChatDataCallback): boolean;
+
+  /**
+   * Register a callback for audio frames in JSON mode
+   *
+   * @returns false (and logs a warning) when JSON mode is not supported by
+   *   this platform's SDK; the callback is stored but never fires
+   */
+  onAudioDataJson(callback: AudioDataJsonCallback): boolean;
+
+  /**
+   * Register a callback for meeting chat messages in JSON mode
+   *
+   * @returns false (and logs a warning) when JSON mode is not supported by
+   *   this platform's SDK; the callback is stored but never fires
+   */
+  onChatDataJson(callback: ChatDataJsonCallback): boolean;
 
   /** Event types the SDK accepted (diagnostics) */
   getSubscribedEvents(): number[];
