@@ -61,6 +61,7 @@ struct MockSdkState {
     int proxy_calls      = 0;
     int subscript_video_calls = 0;
     int set_option_calls = 0;
+    int config_json_calls = 0;
 
     // Ordered log of SDK calls, e.g. {"open", "set_option:1=1", "config", "join"}
     std::vector<std::string> call_log;
@@ -86,6 +87,7 @@ struct MockSdkState {
     bool last_config_params_null = false;
     std::vector<int> config_media_types_history;
     std::optional<transcript_parameters> last_transcript_params;
+    std::string last_config_json;
 
     // set_option() — (key, value) pairs in call order
     std::vector<std::pair<int, int>> options_set;
@@ -120,6 +122,8 @@ void mock_trigger_ds_data(unsigned char* buf, int size, uint64_t ts, rtms_metada
 void mock_trigger_transcript_data(unsigned char* buf, int size, uint64_t ts, rtms_metadata* md);
 #if RTMS_SDK_HAS_OPTIONS
 void mock_trigger_chat_data(unsigned char* buf, int size, uint64_t ts, rtms_metadata* md);
+void mock_trigger_audio_data_json(unsigned char* buf, int size, uint64_t ts, const char* json, int json_len);
+void mock_trigger_chat_data_json(unsigned char* buf, int size, uint64_t ts, const char* json, int json_len);
 #endif
 void mock_trigger_leave(int reason);
 void mock_trigger_event_ex(const std::string& compact_str);

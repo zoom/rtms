@@ -109,6 +109,7 @@ private:
     Napi::Value setTransportProtocol(const Napi::CallbackInfo& info);
     Napi::Value setMessageFormat(const Napi::CallbackInfo& info);
     Napi::Value setApplicationLayerEncryption(const Napi::CallbackInfo& info);
+    Napi::Value setJsonMode(const Napi::CallbackInfo& info);
     Napi::Value getSubscribedEvents(const Napi::CallbackInfo& info);
     Napi::Value getPendingEvents(const Napi::CallbackInfo& info);
     Napi::Value getFailedSubscriptions(const Napi::CallbackInfo& info);
@@ -132,6 +133,8 @@ private:
     Napi::Value setOnVideoData(const Napi::CallbackInfo& info);
     Napi::Value setOnTranscriptData(const Napi::CallbackInfo& info);
     Napi::Value setOnChatData(const Napi::CallbackInfo& info);
+    Napi::Value setOnAudioDataJson(const Napi::CallbackInfo& info);
+    Napi::Value setOnChatDataJson(const Napi::CallbackInfo& info);
     Napi::Value setOnLeave(const Napi::CallbackInfo& info);
     Napi::Value setOnEventEx(const Napi::CallbackInfo& info);
 
@@ -151,6 +154,8 @@ private:
     Napi::ThreadSafeFunction tsfn_video_data_;
     Napi::ThreadSafeFunction tsfn_transcript_data_;
     Napi::ThreadSafeFunction tsfn_chat_data_;
+    Napi::ThreadSafeFunction tsfn_audio_data_json_;
+    Napi::ThreadSafeFunction tsfn_chat_data_json_;
     Napi::ThreadSafeFunction tsfn_leave_;
     Napi::ThreadSafeFunction tsfn_event_ex_;
     Napi::ThreadSafeFunction tsfn_participant_video_;
@@ -185,6 +190,8 @@ void NodeClient::releaseCallbacks() {
     drop(tsfn_video_data_);
     drop(tsfn_transcript_data_);
     drop(tsfn_chat_data_);
+    drop(tsfn_audio_data_json_);
+    drop(tsfn_chat_data_json_);
     drop(tsfn_leave_);
     drop(tsfn_event_ex_);
     drop(tsfn_participant_video_);
@@ -699,6 +706,68 @@ Napi::Value NodeClient::setOnChatData(const Napi::CallbackInfo& info) {
     return Napi::Boolean::New(env, supported);
 }
 
+Napi::Value NodeClient::setOnAudioDataJson(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::HandleScope scope(env);
+
+    if (info.Length() < 1 || !info[0].IsFunction()) {
+        Napi::TypeError::New(env, "Function argument expected").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    Napi::Function callback = info[0].As<Napi::Function>();
+
+    if (tsfn_audio_data_json_) {
+        tsfn_audio_data_json_.Release();
+    }
+
+    tsfn_audio_data_json_ = Napi::ThreadSafeFunction::New(
+        env, callback, "AudioDataJsonCallback", 0, 1
+    );
+
+    bool supported = client_->setOnAudioDataJson([this](const vector<uint8_t>& data, uint64_t timestamp, const string& json) {
+        auto callback = [data, timestamp, json]
+                       (Napi::Env env, Napi::Function jsCallback) {
+            Napi::Buffer<uint8_t> buffer = Napi::Buffer<uint8_t>::Copy(env, data.data(), data.size());
+            jsCallback.Call({buffer, Napi::Number::New(env, timestamp), Napi::String::New(env, json)});
+        };
+        tsfn_audio_data_json_.BlockingCall(callback);
+    });
+
+    return Napi::Boolean::New(env, supported);
+}
+
+Napi::Value NodeClient::setOnChatDataJson(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::HandleScope scope(env);
+
+    if (info.Length() < 1 || !info[0].IsFunction()) {
+        Napi::TypeError::New(env, "Function argument expected").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    Napi::Function callback = info[0].As<Napi::Function>();
+
+    if (tsfn_chat_data_json_) {
+        tsfn_chat_data_json_.Release();
+    }
+
+    tsfn_chat_data_json_ = Napi::ThreadSafeFunction::New(
+        env, callback, "ChatDataJsonCallback", 0, 1
+    );
+
+    bool supported = client_->setOnChatDataJson([this](const vector<uint8_t>& data, uint64_t timestamp, const string& json) {
+        auto callback = [data, timestamp, json]
+                       (Napi::Env env, Napi::Function jsCallback) {
+            Napi::Buffer<uint8_t> buffer = Napi::Buffer<uint8_t>::Copy(env, data.data(), data.size());
+            jsCallback.Call({buffer, Napi::Number::New(env, timestamp), Napi::String::New(env, json)});
+        };
+        tsfn_chat_data_json_.BlockingCall(callback);
+    });
+
+    return Napi::Boolean::New(env, supported);
+}
+
 Napi::Value NodeClient::setOnLeave(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
@@ -995,6 +1064,23 @@ Napi::Value NodeClient::setMessageFormat(const Napi::CallbackInfo& info) {
     return Napi::Boolean::New(env, true);
 }
 
+Napi::Value NodeClient::setJsonMode(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::HandleScope scope(env);
+
+    if (info.Length() < 1 || !info[0].IsBoolean()) {
+        Napi::TypeError::New(env, "Boolean argument expected").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    try {
+        client_->setJsonMode(info[0].As<Napi::Boolean>().Value());
+    } catch (const rtms::Exception& e) {
+        Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    return Napi::Boolean::New(env, true);
+}
+
 Napi::Value NodeClient::setApplicationLayerEncryption(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
@@ -1132,6 +1218,7 @@ Napi::Object NodeClient::init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("setTransportProtocol", &NodeClient::setTransportProtocol),
         InstanceMethod("setMessageFormat", &NodeClient::setMessageFormat),
         InstanceMethod("setApplicationLayerEncryption", &NodeClient::setApplicationLayerEncryption),
+        InstanceMethod("setJsonMode", &NodeClient::setJsonMode),
         InstanceMethod("getSubscribedEvents", &NodeClient::getSubscribedEvents),
         InstanceMethod("getPendingEvents", &NodeClient::getPendingEvents),
         InstanceMethod("getFailedSubscriptions", &NodeClient::getFailedSubscriptions),
@@ -1148,6 +1235,8 @@ Napi::Object NodeClient::init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("onVideoData", &NodeClient::setOnVideoData),
         InstanceMethod("onTranscriptData", &NodeClient::setOnTranscriptData),
         InstanceMethod("onChatData", &NodeClient::setOnChatData),
+        InstanceMethod("onAudioDataJson", &NodeClient::setOnAudioDataJson),
+        InstanceMethod("onChatDataJson", &NodeClient::setOnChatDataJson),
         InstanceMethod("onLeave", &NodeClient::setOnLeave),
         InstanceMethod("onEventEx", &NodeClient::setOnEventEx),
         InstanceMethod("subscribeEvent", &NodeClient::subscribeEvent),

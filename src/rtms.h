@@ -726,6 +726,8 @@ public:
     using VideoDataFn = function<void(const vector<uint8_t>&, uint64_t,  const Metadata&)>;
     using TranscriptDataFn = function<void(const vector<uint8_t>&, uint64_t, const Metadata&)>;
     using ChatDataFn = function<void(const vector<uint8_t>&, uint64_t, const Metadata&)>;
+    using AudioDataJsonFn = function<void(const vector<uint8_t>&, uint64_t, const string&)>;
+    using ChatDataJsonFn = function<void(const vector<uint8_t>&, uint64_t, const string&)>;
     using LeaveFn = function<void(int)>;
     using EventExFn = function<void(const string&)>;
     using ParticipantVideoFn = function<void(const vector<int>&, bool)>;
@@ -767,15 +769,18 @@ public:
     void setTransportProtocol(int protocol);          // TRANSPORT_PROTOCOL
     void setMessageFormat(int format);                // MESSAGE_FORMAT
     void setApplicationLayerEncryption(bool enable);
+    void setJsonMode(bool enable);
     int transportProtocol() const;                    // 0 = SDK default (WEBSOCKET)
     int messageFormat() const;                        // 0 = SDK default (JSON)
     bool applicationLayerEncryption() const;
+    bool jsonMode() const;
 
     // Validation helpers shared by all bindings (no SDK handle needed), so
     // bindings that defer SDK allocation can still fail fast with the same
     // error text. Throw rtms::Exception on invalid/unsupported values.
     static void validateTransportProtocol(int protocol);
     static void validateMessageFormat(int format);
+    static void validateJsonMode(bool enable);
     static void validateProxyCompatibility(int protocol, const string& proxy_type);
 
     // Capabilities of the SDK this module was built against.
@@ -794,6 +799,8 @@ public:
     // Meeting chat messages (options-API SDK). Returns false and logs a warning
     // when the SDK does not support chat (callback is stored but never fires).
     bool setOnChatData(ChatDataFn callback);
+    bool setOnAudioDataJson(AudioDataJsonFn callback);
+    bool setOnChatDataJson(ChatDataJsonFn callback);
     void setOnLeave(LeaveFn callback);
     void setOnEventEx(EventExFn callback);
 
@@ -845,6 +852,8 @@ public:
     void on_transcript_data(unsigned char* data_buf, int size, uint64_t timestamp, struct rtms_metadata* md) override;
 #if RTMS_SDK_HAS_OPTIONS
     void on_chat_data(unsigned char* data_buf, int size, uint64_t timestamp, struct rtms_metadata* md) override;
+    void on_audio_data_json(unsigned char* data_buf, int size, uint64_t timestamp, const char* json, int json_len) override;
+    void on_chat_data_json(unsigned char* data_buf, int size, uint64_t timestamp, const char* json, int json_len) override;
 #endif
     void on_leave(int reason) override;
     void on_event_ex(const std::string& compact_str) override;
@@ -878,6 +887,8 @@ private:
     VideoDataFn video_data_callback_;
     TranscriptDataFn transcript_data_callback_;
     ChatDataFn chat_data_callback_;
+    AudioDataJsonFn audio_data_json_callback_;
+    ChatDataJsonFn chat_data_json_callback_;
     LeaveFn leave_callback_;
     EventExFn event_ex_callback_;
     ParticipantVideoFn participant_video_callback_;
@@ -896,6 +907,7 @@ private:
     int message_format_;
     bool ale_;
     bool ale_set_;
+    bool json_mode_;
     string proxy_type_;
     void applyConnectionOptions();
 

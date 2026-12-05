@@ -2026,6 +2026,20 @@ class Client(_ClientBase):
 
     onChatData = on_chat_data
 
+    def on_audio_data_json(self, callback) -> None:
+        """Register an audio JSON-mode callback receiving ``(data, timestamp, json)``."""
+        super().on_audio_data_json(self._wrap_callback(callback))
+        _drain_native_logs()
+
+    onAudioDataJson = on_audio_data_json
+
+    def on_chat_data_json(self, callback) -> None:
+        """Register a chat JSON-mode callback receiving ``(data, timestamp, json)``."""
+        super().on_chat_data_json(self._wrap_callback(callback))
+        _drain_native_logs()
+
+    onChatDataJson = on_chat_data_json
+
     # ========================================================================
     # Leave handling
     # ========================================================================

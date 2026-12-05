@@ -52,6 +52,8 @@ public:
         if (!deskshare_data_callback_.is_none()) _registerDeskshareData();
         if (!transcript_data_callback_.is_none()) _registerTranscriptData();
         if (!chat_data_callback_.is_none())      _registerChatData();
+        if (!audio_data_json_callback_.is_none()) _registerAudioDataJson();
+        if (!chat_data_json_callback_.is_none()) _registerChatDataJson();
         if (!leave_callback_.is_none())          _registerLeave();
         if (!event_ex_callback_.is_none())       _registerEventEx();
         if (!participant_video_callback_.is_none()) _registerParticipantVideo();
@@ -68,6 +70,7 @@ public:
         if (pending_transport_protocol_) client_->setTransportProtocol(pending_transport_protocol_);
         if (pending_message_format_)     client_->setMessageFormat(pending_message_format_);
         if (pending_ale_set_)            client_->setApplicationLayerEncryption(pending_ale_);
+        if (pending_json_mode_)          client_->setJsonMode(pending_json_mode_);
         if (!pending_proxy_type_.empty()) client_->setProxy(pending_proxy_type_, pending_proxy_url_);
 
         // Replay event subscriptions buffered before alloc().
@@ -189,6 +192,13 @@ public:
         pending_ale_set_ = true;
     }
 
+    void setJsonMode(bool enable) {
+        requireNotReleased("setJsonMode");
+        Client::validateJsonMode(enable);
+        if (client_) client_->setJsonMode(enable);
+        pending_json_mode_ = enable;
+    }
+
     // ========================================================================
     // Parameter Setting Methods
     // Buffer params pre-alloc; apply immediately post-alloc.
@@ -273,6 +283,24 @@ public:
         if (!Client::sdkSupportsChat()) {
             RTMS_LOG(Warn, "core", "", "chat data is not supported by the RTMS SDK on this platform ("
                      << Client::platformName() << "); the on_chat_data callback will not fire");
+        }
+    }
+
+    void onAudioDataJson(py::function callback) {
+        audio_data_json_callback_ = callback;
+        if (client_) _registerAudioDataJson();
+        if (!Client::sdkSupportsOptions()) {
+            RTMS_LOG(Warn, "core", "", "audio JSON data is not supported by the RTMS SDK on this platform ("
+                     << Client::platformName() << "); the on_audio_data_json callback will not fire");
+        }
+    }
+
+    void onChatDataJson(py::function callback) {
+        chat_data_json_callback_ = callback;
+        if (client_) _registerChatDataJson();
+        if (!Client::sdkSupportsOptions()) {
+            RTMS_LOG(Warn, "core", "", "chat JSON data is not supported by the RTMS SDK on this platform ("
+                     << Client::platformName() << "); the on_chat_data_json callback will not fire");
         }
     }
 
@@ -388,6 +416,8 @@ private:
     py::object deskshare_data_callback_ = py::none();
     py::object transcript_data_callback_ = py::none();
     py::object chat_data_callback_ = py::none();
+    py::object audio_data_json_callback_ = py::none();
+    py::object chat_data_json_callback_ = py::none();
     py::object leave_callback_ = py::none();
     py::object event_ex_callback_ = py::none();
     py::object participant_video_callback_ = py::none();
@@ -405,6 +435,7 @@ private:
     int  pending_message_format_ = 0;
     bool pending_ale_ = false;
     bool pending_ale_set_ = false;
+    bool pending_json_mode_ = false;
 
     // ── Private registration helpers ────────────────────────────────────────
     // Each helper wires one stored py::object into the C++ Client.
@@ -500,6 +531,30 @@ private:
         });
     }
 
+    void _registerAudioDataJson() {
+        client_->setOnAudioDataJson([this](const std::vector<uint8_t>& data, uint64_t timestamp, const std::string& json) {
+            if (!audio_data_json_callback_.is_none()) {
+                py::gil_scoped_acquire acquire;
+                try {
+                    py::bytes py_data(reinterpret_cast<const char*>(data.data()), data.size());
+                    audio_data_json_callback_(py_data, timestamp, json);
+                } catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in audio_data_json callback: " << e.what()); }
+            }
+        });
+    }
+
+    void _registerChatDataJson() {
+        client_->setOnChatDataJson([this](const std::vector<uint8_t>& data, uint64_t timestamp, const std::string& json) {
+            if (!chat_data_json_callback_.is_none()) {
+                py::gil_scoped_acquire acquire;
+                try {
+                    py::bytes py_data(reinterpret_cast<const char*>(data.data()), data.size());
+                    chat_data_json_callback_(py_data, timestamp, json);
+                } catch (const py::error_already_set& e) { RTMS_LOG(Error, "callback", "", "Error in chat_data_json callback: " << e.what()); }
+            }
+        });
+    }
+
     void _registerLeave() {
         client_->setOnLeave([this](int reason) {
             if (!leave_callback_.is_none()) {
@@ -549,6 +604,8 @@ private:
         deskshare_data_callback_ = py::none();
         transcript_data_callback_ = py::none();
         chat_data_callback_ = py::none();
+        audio_data_json_callback_ = py::none();
+        chat_data_json_callback_ = py::none();
         leave_callback_ = py::none();
         event_ex_callback_ = py::none();
         participant_video_callback_ = py::none();
@@ -566,6 +623,12 @@ private:
             client_->setOnTranscriptData([](const std::vector<uint8_t>&, uint64_t, const Metadata&) {});
             if (Client::sdkSupportsChat() && !chat_data_callback_.is_none()) {
                 client_->setOnChatData([](const std::vector<uint8_t>&, uint64_t, const Metadata&) {});
+            }
+            if (Client::sdkSupportsOptions() && !audio_data_json_callback_.is_none()) {
+                client_->setOnAudioDataJson([](const std::vector<uint8_t>&, uint64_t, const std::string&) {});
+            }
+            if (Client::sdkSupportsOptions() && !chat_data_json_callback_.is_none()) {
+                client_->setOnChatDataJson([](const std::vector<uint8_t>&, uint64_t, const std::string&) {});
             }
             client_->setOnLeave([](int) {});
             client_->setOnEventEx([](const std::string&) {});
@@ -825,6 +888,12 @@ PYBIND11_MODULE(_rtms, m) {
         .def("setApplicationLayerEncryption", &PyClient::setApplicationLayerEncryption,
              "Enable/disable application-layer encryption of media payloads. Must be called before join()",
              py::arg("enable"))
+        .def("set_json_mode", &PyClient::setJsonMode,
+             "Enable/disable JSON mode (config_json handshake, on_audio_data_json/on_chat_data_json). Must be called before join()",
+             py::arg("enable"))
+        .def("setJsonMode", &PyClient::setJsonMode,
+             "Enable/disable JSON mode (config_json handshake, on_audio_data_json/on_chat_data_json). Must be called before join()",
+             py::arg("enable"))
         .def("get_subscribed_events", &PyClient::getSubscribedEvents,
              "Event types accepted by the SDK")
         .def("getSubscribedEvents", &PyClient::getSubscribedEvents,
@@ -891,6 +960,14 @@ PYBIND11_MODULE(_rtms, m) {
              "Register meeting chat data callback (see SDK_FEATURES['CHAT'] for platform support)")
         .def("onChatData", &PyClient::onChatData,
              "Register meeting chat data callback (see SDK_FEATURES['CHAT'] for platform support)")
+        .def("on_audio_data_json", &PyClient::onAudioDataJson,
+             "Register audio JSON-mode callback (see SDK_FEATURES['SET_OPTION'] for platform support)")
+        .def("onAudioDataJson", &PyClient::onAudioDataJson,
+             "Register audio JSON-mode callback (see SDK_FEATURES['SET_OPTION'] for platform support)")
+        .def("on_chat_data_json", &PyClient::onChatDataJson,
+             "Register chat JSON-mode callback (see SDK_FEATURES['SET_OPTION'] for platform support)")
+        .def("onChatDataJson", &PyClient::onChatDataJson,
+             "Register chat JSON-mode callback (see SDK_FEATURES['SET_OPTION'] for platform support)")
         .def("on_leave", &PyClient::onLeave,
              "Register leave callback")
         .def("onLeave", &PyClient::onLeave,

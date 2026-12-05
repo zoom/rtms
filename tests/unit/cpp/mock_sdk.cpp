@@ -50,6 +50,19 @@ int rtms_sdk::config(struct media_parameters* params, int media_types, int featu
     return mock_config(params, media_types, feature_ids);
 }
 
+int rtms_sdk::config_json(const char* json, int json_len, int media_types, int feature_ids) {
+    ++g_mock_state.config_json_calls;
+    g_mock_state.call_log.push_back("config_json");
+    g_mock_state.last_config_json.assign(json ? json : "", json ? json_len : 0);
+    g_mock_state.last_media_types = media_types;
+    g_mock_state.last_feature_ids = feature_ids;
+    g_mock_state.config_media_types_history.push_back(media_types);
+    if (g_mock_state.config_result_with_chat != RTMS_SDK_OK && (media_types & SDK_CHAT)) {
+        return g_mock_state.config_result_with_chat;
+    }
+    return g_mock_state.config_result;
+}
+
 int rtms_sdk::set_option(int key, void* value) {
     ++g_mock_state.set_option_calls;
     int v = value ? *static_cast<int*>(value) : -1;
@@ -211,6 +224,16 @@ void mock_trigger_transcript_data(unsigned char* buf, int size, uint64_t ts, rtm
 void mock_trigger_chat_data(unsigned char* buf, int size, uint64_t ts, rtms_metadata* md) {
     if (g_mock_state.last_sink)
         g_mock_state.last_sink->on_chat_data(buf, size, ts, md);
+}
+
+void mock_trigger_audio_data_json(unsigned char* buf, int size, uint64_t ts, const char* json, int json_len) {
+    if (g_mock_state.last_sink)
+        g_mock_state.last_sink->on_audio_data_json(buf, size, ts, json, json_len);
+}
+
+void mock_trigger_chat_data_json(unsigned char* buf, int size, uint64_t ts, const char* json, int json_len) {
+    if (g_mock_state.last_sink)
+        g_mock_state.last_sink->on_chat_data_json(buf, size, ts, json, json_len);
 }
 #endif
 

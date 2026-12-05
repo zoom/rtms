@@ -626,7 +626,8 @@ Client::Client()
       transport_protocol_(0),
       message_format_(0),
       ale_(false),
-      ale_set_(false) {
+      ale_set_(false),
+      json_mode_(false) {
     sdk_ = rtms_sdk_provider::instance()->create_sdk();
     if (!sdk_) {
         throw Exception(RTMS_SDK_FAILURE, "Failed to allocate RTMS SDK instance");
@@ -972,6 +973,26 @@ void Client::configure(const MediaParams& params, int media_types) {
     applyMediaConfig(/*apply_defaults=*/true);
 }
 
+#if RTMS_SDK_HAS_OPTIONS
+namespace {
+string mediaParamsJson(const media_parameters* params) {
+    string json = "{";
+    if (params && params->audio_param) {
+        const audio_parameters& a = *params->audio_param;
+        json += "\"audio\":{\"content_type\":" + std::to_string(a.content_type) +
+                ",\"codec\":" + std::to_string(a.codec) +
+                ",\"sample_rate\":" + std::to_string(a.sample_rate) +
+                ",\"channel\":" + std::to_string(a.channel) +
+                ",\"data_opt\":" + std::to_string(a.data_opt) +
+                ",\"duration\":" + std::to_string(a.duration) +
+                ",\"frame_size\":" + std::to_string(a.frame_size) + "}";
+    }
+    json += "}";
+    return json;
+}
+}
+#endif
+
 void Client::applyMediaConfig(bool apply_defaults) {
     // Don't call sdk_->config() until sdk_->open() has been called in join().
     // Calling config() before open() (e.g. from setOnVideoData) hangs for VIDEO.
@@ -1001,6 +1022,10 @@ void Client::applyMediaConfig(bool apply_defaults) {
 
     auto callConfig = [this](media_parameters* params, int types) {
 #if RTMS_SDK_HAS_OPTIONS
+        if (json_mode_) {
+            const string json = mediaParamsJson(params);
+            return sdk_->config_json(json.data(), static_cast<int>(json.size()), types, FEATURE_RTMS_APP);
+        }
         // Options-API SDK: ALE is set via set_option(); config() takes feature_ids.
         return sdk_->config(params, types, FEATURE_RTMS_APP);
 #else
@@ -1139,6 +1164,18 @@ void Client::validateMessageFormat(int format) {
 #endif
 }
 
+void Client::validateJsonMode(bool enable) {
+#if !RTMS_SDK_HAS_OPTIONS
+    if (enable) {
+        throw Exception(RTMS_SDK_NOT_EXIST,
+                        string("JSON mode is not supported by the RTMS SDK on this platform (") +
+                        platformName() + ")");
+    }
+#else
+    (void)enable;
+#endif
+}
+
 void Client::validateProxyCompatibility(int protocol, const string& proxy_type) {
     if (protocol == static_cast<int>(TRANSPORT_PROTOCOL::SRT) && !proxy_type.empty()) {
         throw Exception(RTMS_SDK_INVALID_ARGS,
@@ -1172,9 +1209,18 @@ void Client::setApplicationLayerEncryption(bool enable) {
     RTMS_LOG(Debug, "config", log_stream_id_, "application-layer encryption " << (enable ? "enabled" : "disabled"));
 }
 
+void Client::setJsonMode(bool enable) {
+    requireSdk("setJsonMode");
+    requireNotJoined("setJsonMode");
+    validateJsonMode(enable);
+    json_mode_ = enable;
+    RTMS_LOG(Debug, "config", log_stream_id_, "json mode " << (enable ? "enabled" : "disabled"));
+}
+
 int Client::transportProtocol() const { return transport_protocol_; }
 int Client::messageFormat() const { return message_format_; }
 bool Client::applicationLayerEncryption() const { return ale_; }
+bool Client::jsonMode() const { return json_mode_; }
 
 void Client::applyConnectionOptions() {
 #if RTMS_SDK_HAS_OPTIONS
@@ -1267,6 +1313,37 @@ bool Client::setOnChatData(ChatDataFn callback) {
 #else
     RTMS_LOG(Warn, "core", log_stream_id_, "chat data is not supported by the RTMS SDK on this platform ("
              << platformName() << "); the onChatData callback will not fire");
+    return false;
+#endif
+}
+
+bool Client::setOnAudioDataJson(AudioDataJsonFn callback) {
+    {
+        lock_guard<mutex> lock(mutex_);
+        audio_data_json_callback_ = std::move(callback);
+    }
+#if RTMS_SDK_HAS_OPTIONS
+    updateMediaConfiguration(MediaType::AUDIO);
+    return true;
+#else
+    RTMS_LOG(Warn, "core", log_stream_id_, "audio JSON data is not supported by the RTMS SDK on this platform ("
+             << platformName() << "); the onAudioDataJson callback will not fire");
+    return false;
+#endif
+}
+
+bool Client::setOnChatDataJson(ChatDataJsonFn callback) {
+    {
+        lock_guard<mutex> lock(mutex_);
+        chat_data_json_callback_ = std::move(callback);
+    }
+#if RTMS_SDK_HAS_OPTIONS
+    chat_rejected_ = false;
+    updateMediaConfiguration(MediaType::CHAT);
+    return true;
+#else
+    RTMS_LOG(Warn, "core", log_stream_id_, "chat JSON data is not supported by the RTMS SDK on this platform ("
+             << platformName() << "); the onChatDataJson callback will not fire");
     return false;
 #endif
 }
@@ -1884,6 +1961,32 @@ void Client::on_chat_data(unsigned char* data_buf, int size, uint64_t timestamp,
     Metadata metadata(md ? *md : empty);
     traceFirstFrame(seen_chat_, "chat", log_stream_id_, size, timestamp, metadata);
     callback(data, timestamp, metadata);
+}
+
+void Client::on_audio_data_json(unsigned char* data_buf, int size, uint64_t timestamp, const char* json, int json_len) {
+    if (!(data_buf && size > 0)) return;
+    AudioDataJsonFn callback;
+    {
+        lock_guard<mutex> lock(mutex_);
+        callback = audio_data_json_callback_;
+    }
+    if (!callback) return;
+    vector<uint8_t> data(data_buf, data_buf + size);
+    string json_str = (json && json_len > 0) ? string(json, json_len) : string();
+    callback(data, timestamp, json_str);
+}
+
+void Client::on_chat_data_json(unsigned char* data_buf, int size, uint64_t timestamp, const char* json, int json_len) {
+    if (!(data_buf && size > 0)) return;
+    ChatDataJsonFn callback;
+    {
+        lock_guard<mutex> lock(mutex_);
+        callback = chat_data_json_callback_;
+    }
+    if (!callback) return;
+    vector<uint8_t> data(data_buf, data_buf + size);
+    string json_str = (json && json_len > 0) ? string(json, json_len) : string();
+    callback(data, timestamp, json_str);
 }
 #endif
 
